@@ -66,11 +66,7 @@ struct Metal {
 };
 template <>
 struct Metal<double> {
-    template <typename Never = void>
-    static std::string name() {
-        static_assert(!std::is_void_v<Never>, "double is not supported: Apple GPUs have no 64-bit floating point");
-        return "";
-    }
+    static std::string name() { return "double_cuda"; }  // In double.metal.
     static std::string declaration() { return ""; }
 };
 template <typename T>

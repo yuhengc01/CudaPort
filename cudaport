@@ -11,6 +11,7 @@ import itertools
 import os
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,11 +37,11 @@ TOKEN = re.compile(r"""
   | (?P<punct>->|.)
 """, re.X | re.S)
 
-VECTOR_TYPES = {f"{base}{n}" for base in "char uchar short ushort int uint float".split() for n in (2, 3, 4)}
+VECTOR_TYPES = {f"{base}{n}" for base in "char uchar short ushort int uint long ulong longlong ulonglong float double".split()
+                for n in (1, 2, 3, 4)}
 BUILTIN_TYPES = VECTOR_TYPES | set(
     "void bool char short int long float unsigned signed size_t int8_t uint8_t int16_t uint16_t "
-    "int32_t uint32_t int64_t uint64_t uchar ushort uint ulong".split())
-OTHER_VECTOR = re.compile(r"(make_)?((u?(char|short|int|long|longlong)|float|double)[1-4])$")
+    "int32_t uint32_t int64_t uint64_t uchar ushort uint ulong double double_cuda".split())
 TYPE_WORDS = {"struct", "class", "union", "enum", "typedef"}
 HOST_ONLY = {"std", "virtual", "FILE", "new", "delete", "__global__"}  # Signs that a type is not for the GPU.
 ATTRIBUTES = {"alignas", "__align__", "__attribute__"}
@@ -50,7 +51,7 @@ METAL_WORDS = {"__shared__": "threadgroup", "__global__": "", "__device__": "", 
                "__restrict": "", "__forceinline__": "inline", "__inline__": "inline", "__noinline__": "",
                "__align__": "alignas", "NULL": "nullptr"}
 # Ordinary names in CUDA that are keywords in Metal; device code gets them with a suffix.
-RESERVED = re.compile(r"\b(kernel|vertex|fragment|device|constant|thread|threadgroup|threadgroup_imageblock|"
+RESERVED = re.compile(r"\b(double|kernel|vertex|fragment|device|constant|thread|threadgroup|threadgroup_imageblock|"
                       r"object_data|ray_data|half|bfloat|as_type|coherent)\b")
 
 
@@ -58,10 +59,6 @@ class Refused(Exception):
     def __init__(self, token, message):
         super().__init__(message)
         self.where = f"{token.file}:{token.line}"
-
-
-class RefusedVector(Refused):
-    """Refused only for its vector type, so an overload for another type can still be used."""
 
 
 # Reading C++ -------------------------------------------------------------------------------------
@@ -298,18 +295,31 @@ def check_device_code(tokens, in_kernel=True):
     """Refuse code that Metal would accept but compute differently, or that has no equivalent yet."""
     words = solid(tokens)
     for before, t in zip([None] + words, words):
-        if t.text == "double":
-            raise Refused(t, "double is not supported: Apple GPUs have no 64-bit floating point")
-        if t.kind == "number" and not t.text.lower().startswith("0x") \
-                and re.search(r"[.eE]", t.text) and t.text[-1] not in "fF":
-            raise Refused(t, f"{t.text} is a double, which Apple GPUs do not have; write {t.text}f "
-                             "if single precision is enough")
-        vector = t.kind == "word" and OTHER_VECTOR.match(t.text)
-        if vector and vector.group(2) not in VECTOR_TYPES:
-            raise RefusedVector(t, f"{vector.group(2)} is not supported")
+        if (t.text == "double" and before and before.text == "long") or (is_double(t) and t.text[-1] in "lL"):
+            raise Refused(t, "long double is not supported in device code")
         if t.text in THREAD_WORDS and not in_kernel:
             raise Refused(t, f"{t.text} can only be used in kernels and __device__ functions for now, not in structs "
                              "or lambdas; pass it as an argument")
+
+
+def is_double(token):
+    """Whether this is a number such as 0.5, which has no f at its end."""
+    number = token.text.lower()
+    return token.kind == "number" and (("p" in number) if number.startswith("0x") else
+                                       bool(re.search(r"[.e]", number))) and number[-1] != "f"
+
+
+def number_value(number):
+    return float.fromhex(number) if number.lower().startswith("0x") else float(number.replace("'", ""))
+
+
+def metal_number(number, single=False):
+    """A double as its bits, or as the float that it becomes when CUDA assigns it to one."""
+    value = number_value(number)
+    if single:
+        value = struct.unpack("f", struct.pack("f", value))[0]
+        return f"{value!r}f" if value == value and abs(value) != float("inf") else "INFINITY"
+    return f"CUDAPORT_F64(0x{struct.unpack('Q', struct.pack('d', value))[0]:016x}ul)"
 
 
 def to_metal(tokens, types, in_function=False):
@@ -326,7 +336,7 @@ def to_metal(tokens, types, in_function=False):
         if t.kind != "word" or t.text not in type_words:
             code = METAL_WORDS.get(t.text, t.text)
             if t.kind == "number":
-                code = re.sub(r"(?i)ll", "l", code)
+                code = metal_number(code) if is_double(t) else re.sub(r"(?i)ll", "l", code)
             out.append(code)
             i += 1
             continue
@@ -581,6 +591,10 @@ class Context:
         return out
 
     def in_macro(self, directive):
+        numbers = [t for t in tokenize(re.sub(r"^#", " ", directive), "") if is_double(t)]
+        if numbers and re.match(r"#\s*define\b", directive):
+            directive = "#" + "".join(metal_number(t.text) if is_double(t) else t.text
+                                      for t in tokenize(directive[1:], ""))
         for name in self.functions:
             directive = re.sub(rf"\b{name}\s*\((\s*\))?", lambda m: f"{name}(cudaport_here" + (")" if m[1] else ", "), directive)
         return directive
@@ -636,6 +650,9 @@ def metal_item(item, types, context):
         if t.text in context.functions and item.solid[i + 1].text == "(" and item.solid[i - 1].text not in (".", "->"):
             raise Refused(t, f"{t.text}() needs to know its thread, so structs cannot call it yet")
     if item.kind == "constant":
+        if "float" in item.front:  # Metal must know the value of a constant already when it compiles.
+            tokens = [t._replace(kind="raw", text=metal_number(t.text, True)) if is_double(t) else t for t in item.tokens]
+            return "constant " + re.sub(r"\b(static|const|constexpr|inline)\b", "", to_metal(tokens, types))
         return "constant " + re.sub(r"\b(static|const|constexpr|inline)\b", "", to_metal(item.tokens, types))
     return to_metal(settle_references(item.tokens, types), types)
 
@@ -786,6 +803,12 @@ def launched_name(out, launch):
 
 # Putting a file together -------------------------------------------------------------------------
 
+def tokens_in(item):
+    if item.kind != "directive":
+        return item.solid
+    return [t._replace(line=item.line, file=item.file) for t in tokenize(item.directive[1:], item.file)]
+
+
 def words_in(tokens):
     return {w for t in tokens if t.kind in ("word", "directive") for w in re.findall(r"[A-Za-z_]\w*", t.text)}
 
@@ -828,20 +851,15 @@ def follow(pending, items, named):
     while pending:
         word = pending.pop()
         seen.add(word)
-        refusals, usable = [], []
+        usable = []
         for i in named.get(word, []):
             item = items[i]
-            try:
-                code = item.tokens
-                if item.kind == "directive":
-                    code = list(tokenize(re.sub(r"^#\s*define\s+\w+(\([^)]*\))?", "", item.directive), item.file))
-                    code = [t._replace(line=item.solid[0].line) for t in code]
-                check_device_code(code, item.kind in ("directive", "function"))
-                usable.append(i)
-            except RefusedVector as refusal:
-                refusals.append(refusal)
-        if refusals and not usable and word != "operator":
-            raise refusals[0]
+            code = item.tokens
+            if item.kind == "directive":
+                code = list(tokenize(re.sub(r"^#\s*define\s+\w+(\([^)]*\))?", "", item.directive), item.file))
+                code = [t._replace(line=item.solid[0].line) for t in code]
+            check_device_code(code, item.kind in ("directive", "function"))
+            usable.append(i)
         needed |= set(usable)
         pending |= set().union(*(words_in(items[i].tokens) for i in usable)) - seen
     return needed
@@ -881,7 +899,16 @@ def translate(path, folders, defines):
             unique = metal_name(kernel.name)
             names[i] = unique if unique not in names.values() else f"{unique}_{i}"
 
-    metal = [(RUNTIME / "kernel_prelude.metal").read_text()]
+    metal = [(RUNTIME / "kernel_prelude.metal").read_text(), "#if defined(CUDAPORT_USES_double_cuda)\n",
+             (RUNTIME / "double.metal").read_text(), "#endif\n"]
+    doubles = [t for i in sorted(needed | set(kernels)) for t in tokens_in(items[i]) if is_double(t) or t.text.startswith("double")]
+    doubles += [t for found in lambdas.values() for t in found.params + found.body if is_double(t) or t.text == "double"]
+    if doubles:
+        metal.insert(0, "#define CUDAPORT_USES_double_cuda\n")
+        first = doubles[0]
+        advice = f"write {first.text}f" if first.kind == "number" else "use float"
+        print(f"{first.file}:{first.line}: note: double precision works, but slowly, because Apple GPUs do not have it; "
+              f"{advice} where single precision is enough", file=sys.stderr)
     metal += [f"#define {d.replace('=', ' ', 1) if '=' in d else d + ' 1'}\n" for d in defines]
     host, tags, position, spaces, namespaces = [], [], None, [], []
     for i, item in enumerate(items):

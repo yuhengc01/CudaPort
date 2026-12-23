@@ -40,9 +40,11 @@ template <typename T> inline constant T* pointer(constant T* p) { return p; }
 
 // CUDA's vectors. Metal's own have other sizes: its float3 takes 16 bytes, not 12.
 #define CUDAPORT_VECTOR(type, name, align2, align4) \
+    struct cuda_##name##1 { type x; }; \
     struct alignas(align2) cuda_##name##2 { type x, y; }; \
     struct cuda_##name##3 { type x, y, z; }; \
     struct alignas(align4) cuda_##name##4 { type x, y, z, w; }; \
+    inline cuda_##name##1 make_##name##1(type x) { return {x}; } \
     inline cuda_##name##2 make_##name##2(type x, type y) { return {x, y}; } \
     inline cuda_##name##3 make_##name##3(type x, type y, type z) { return {x, y, z}; } \
     inline cuda_##name##4 make_##name##4(type x, type y, type z, type w) { return {x, y, z, w}; }
@@ -52,25 +54,52 @@ CUDAPORT_VECTOR(short, short, 4, 8)
 CUDAPORT_VECTOR(ushort, ushort, 4, 8)
 CUDAPORT_VECTOR(int, int, 8, 16)
 CUDAPORT_VECTOR(uint, uint, 8, 16)
+CUDAPORT_VECTOR(long, long, 16, 16)
+CUDAPORT_VECTOR(ulong, ulong, 16, 16)
+CUDAPORT_VECTOR(long, longlong, 16, 16)
+CUDAPORT_VECTOR(ulong, ulonglong, 16, 16)
 CUDAPORT_VECTOR(float, float, 8, 16)
+#define char1 cuda_char1
 #define char2 cuda_char2
 #define char3 cuda_char3
 #define char4 cuda_char4
+#define uchar1 cuda_uchar1
 #define uchar2 cuda_uchar2
 #define uchar3 cuda_uchar3
 #define uchar4 cuda_uchar4
+#define short1 cuda_short1
 #define short2 cuda_short2
 #define short3 cuda_short3
 #define short4 cuda_short4
+#define ushort1 cuda_ushort1
 #define ushort2 cuda_ushort2
 #define ushort3 cuda_ushort3
 #define ushort4 cuda_ushort4
+#define int1 cuda_int1
 #define int2 cuda_int2
 #define int3 cuda_int3
 #define int4 cuda_int4
+#define uint1 cuda_uint1
 #define uint2 cuda_uint2
 #define uint3 cuda_uint3
 #define uint4 cuda_uint4
+#define long1 cuda_long1
+#define long2 cuda_long2
+#define long3 cuda_long3
+#define long4 cuda_long4
+#define ulong1 cuda_ulong1
+#define ulong2 cuda_ulong2
+#define ulong3 cuda_ulong3
+#define ulong4 cuda_ulong4
+#define longlong1 cuda_longlong1
+#define longlong2 cuda_longlong2
+#define longlong3 cuda_longlong3
+#define longlong4 cuda_longlong4
+#define ulonglong1 cuda_ulonglong1
+#define ulonglong2 cuda_ulonglong2
+#define ulonglong3 cuda_ulonglong3
+#define ulonglong4 cuda_ulonglong4
+#define float1 cuda_float1
 #define float2 cuda_float2
 #define float3 cuda_float3
 #define float4 cuda_float4
