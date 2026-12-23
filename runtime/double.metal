@@ -129,6 +129,59 @@ inline ulong sqrt_f64(ulong a) {
     return round_f64(0, (odd ? x.e - 1021 : x.e - 1022) / 2 + 1022, (s << 7) | ulong(left != 0));
 }
 
+// a * b + c, rounded once.
+inline ulong fma_f64(ulong a, ulong b, ulong c) {
+    const ulong ma = a & ~f64_sign, mb = b & ~f64_sign, mc = c & ~f64_sign;
+    if (ma >= f64_infinity || mb >= f64_infinity || mc >= f64_infinity || ma == 0 || mb == 0) return add_f64(mul_f64(a, b), c);
+    if (mc == 0 && mul_f64(a, b) << 1) return mul_f64(a, b);
+    const parts x = take_apart(ma), y = take_apart(mb), z = mc ? take_apart(mc) : parts{0, 0};
+    // Both in 128 bits, with the highest one in bit 126.
+    ulong high = metal::mulhi(x.f, y.f), low = x.f * y.f;
+    const int lead = metal::clz(high) - 1;
+    if (lead) {
+        high = (high << lead) | (low >> (64 - lead));
+        low <<= lead;
+    }
+    int e = x.e + y.e - 2170 - lead;  // The product is (high, low) * 2^e.
+    ulong sign = (a ^ b) & f64_sign, high2 = z.f, low2 = 0;
+    const bool subtract = ((a ^ b ^ c) & f64_sign) != 0;
+    int behind = mc ? e - (z.e - 1149) : 0;
+    if (mc && (behind < 0 || (behind == 0 && high < high2))) {
+        const ulong h = high, l = low;
+        high = high2, low = low2, high2 = h, low2 = l;
+        e = z.e - 1149;
+        behind = -behind;
+        sign = c & f64_sign;
+    }
+    if (behind >= 64) {
+        low2 = shift_right(high2, behind - 64) | ulong(low2 != 0);
+        high2 = 0;
+    } else if (behind) {
+        low2 = (high2 << (64 - behind)) | shift_right(low2, behind);
+        high2 >>= behind;
+    }
+    if (subtract) {
+        high -= high2 + ulong(low < low2);
+        low -= low2;
+    } else {
+        low += low2;
+        high += high2 + ulong(low < low2);
+    }
+    if (high == 0) {
+        if (low == 0) return 0;
+        high = low;
+        low = 0;
+        e -= 64;
+    }
+    const int more = metal::clz(high);
+    if (more) {
+        high = (high << more) | (low >> (64 - more));
+        low <<= more;
+        e -= more;
+    }
+    return round_f64(sign, e + 64 + 1085, high | ulong(low != 0));
+}
+
 // Conversions
 inline ulong from_ulong(ulong x, ulong sign) {
     return round_f64(sign, 1085, x);
@@ -594,7 +647,93 @@ CUDAPORT_MATH64(atan2)
 inline double_cuda asin(double_cuda x) { return fabs(x) <= 1 ? atan2(x, sqrt((1 - x) * (1 + x))) : CUDAPORT_F64(cudaport::f64_nan); }
 inline double_cuda acos(double_cuda x) { return fabs(x) <= 1 ? 2 * atan2(sqrt(1 - x), sqrt(1 + x)) : CUDAPORT_F64(cudaport::f64_nan); }
 
-// The names with an f are for float, whatever they are given.
+inline double_cuda fma(double_cuda a, double_cuda b, double_cuda c) { return CUDAPORT_F64(cudaport::fma_f64(a.bits, b.bits, c.bits)); }
+inline double_cuda expm1(double_cuda x) {  // exp(x) - 1 without losing the digits of a small x.
+    if (!(fabs(x) < 0.5f)) return exp(x) - 1;
+    double_cuda sum = 1;
+    for (int n = 16; n > 1; --n) sum = 1 + sum * x / n;
+    return sum * x;
+}
+inline double_cuda log1p(double_cuda x) {
+    const double_cuda y = 1 + x;
+    return y == 1 || isinf(y) ? x : log(y) * (x / (y - 1));
+}
+inline double_cuda sinh(double_cuda x) {
+    const double_cuda t = expm1(fabs(x));
+    return copysign(isinf(t) ? t : (t + t / (t + 1)) * 0.5f, x);
+}
+inline double_cuda cosh(double_cuda x) {
+    const double_cuda t = exp(fabs(x));
+    return (t + 1 / t) * 0.5f;
+}
+inline double_cuda tanh(double_cuda x) {
+    if (fabs(x) > 20) return copysign(double_cuda(1), x);
+    const double_cuda t = expm1(2 * fabs(x));
+    return copysign(t / (t + 2), x);
+}
+inline double_cuda hypot(double_cuda x, double_cuda y) {
+    const double_cuda a = fmax(fabs(x), fabs(y)), b = fmin(fabs(x), fabs(y));
+    return a == 0 || isinf(a) ? a : a * sqrt(1 + (b / a) * (b / a));
+}
+CUDAPORT_MATH64(hypot)
+inline double_cuda cbrt(double_cuda x) {
+    if (x == 0 || !isfinite(x)) return x;
+    const double_cuda size = fabs(x), r = exp2(log2(size) / 3);
+    return copysign(r - (r - size / (r * r)) / 3, x);
+}
+inline double_cuda erfc(double_cuda x);
+inline double_cuda erf(double_cuda x) {
+    if (fabs(x) > 2) return copysign(1 - erfc(fabs(x)), x);
+    double_cuda sum = 0;  // As in erff.
+    for (int n = 38; n > 0; --n) sum = (1 + sum) * 2 * x * x / (2 * n + 1);
+    return CUDAPORT_F64(0x3ff20dd750429b6dul) * x * exp(-x * x) * (1 + sum);
+}
+inline double_cuda erfc(double_cuda x) {
+    if (x < 2) return 1 - erf(x);
+    if (x > 28) return 0;
+    double_cuda below = x;
+    for (int n = 110; n > 0; --n) below = x + 0.5f * n / below;
+    return CUDAPORT_F64(0x3fe20dd750429b6dul) * exp(-x * x) / below;
+}
+inline double_cuda __dadd_rn(double_cuda a, double_cuda b) { return a + b; }
+inline double_cuda __dsub_rn(double_cuda a, double_cuda b) { return a - b; }
+inline double_cuda __dmul_rn(double_cuda a, double_cuda b) { return a * b; }
+inline double_cuda __ddiv_rn(double_cuda a, double_cuda b) { return a / b; }
+inline double_cuda __drcp_rn(double_cuda a) { return 1 / a; }
+inline double_cuda __dsqrt_rn(double_cuda a) { return sqrt(a); }
+inline double_cuda __longlong_as_double(long x) { return CUDAPORT_F64(ulong(x)); }
+inline long __double_as_longlong(double_cuda x) { return long(x.bits); }
+#define CUDAPORT_SINCOS(memory) \
+    inline void sincos(double_cuda x, memory double_cuda* s, memory double_cuda* c) { *s = sin(x), *c = cos(x); }
+CUDAPORT_SINCOS(device)
+CUDAPORT_SINCOS(thread)
+CUDAPORT_SINCOS(threadgroup)
+#undef CUDAPORT_SINCOS
+
+// Metal has no 64-bit atomics for this. While a thread adds, the upper half of the number is a NaN that no
+// calculation gives, and the other threads wait. The threads of a warp run together, so the one that adds must
+// finish inside the loop: if it left the loop first, it would wait for the others while they wait for it.
+// simd_all keeps the compiler from moving the work out of the loop.
+inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
+    device metal::atomic_uint* const half_of = (device metal::atomic_uint*)p;
+    const uint taken = 0x7ff8c0dau;
+    double_cuda old = 0;
+    bool done = false;
+    while (!metal::simd_all(done)) {
+        if (done) continue;
+        const uint high = metal::atomic_exchange_explicit(half_of + 1, taken, metal::memory_order_relaxed);
+        if (high == taken) continue;
+        __threadfence();
+        old = CUDAPORT_F64((ulong(high) << 32) | metal::atomic_load_explicit(half_of, metal::memory_order_relaxed));
+        const double_cuda sum = old + value;
+        metal::atomic_store_explicit(half_of, uint(sum.bits), metal::memory_order_relaxed);
+        __threadfence();
+        metal::atomic_store_explicit(half_of + 1, uint(sum.bits >> 32), metal::memory_order_relaxed);
+        done = true;
+    }
+    return old;
+}
+
 #undef CUDAPORT_NUMBER
 #undef CUDAPORT_MIXED
 #undef CUDAPORT_OPERATOR

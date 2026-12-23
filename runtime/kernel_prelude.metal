@@ -11,13 +11,14 @@
     cudaport::metal_uint3 cudaport_grid [[threadgroups_per_grid]], \
     cudaport::metal_uint3 cudaport_thread [[thread_position_in_threadgroup]], \
     cudaport::metal_uint3 cudaport_threads [[threads_per_threadgroup]], \
+    uint cudaport_lane [[thread_index_in_simdgroup]], \
     constant ulong* cudaport_variables [[buffer(1)]], \
     threadgroup char* cudaport_shared [[threadgroup(0)]]
 #define CUDAPORT_HERE \
     const cudaport_context cudaport_here = { \
         {cudaport_block.x, cudaport_block.y, cudaport_block.z}, {cudaport_grid.x, cudaport_grid.y, cudaport_grid.z}, \
         {cudaport_thread.x, cudaport_thread.y, cudaport_thread.z}, \
-        {cudaport_threads.x, cudaport_threads.y, cudaport_threads.z}, cudaport_variables, cudaport_shared};
+        {cudaport_threads.x, cudaport_threads.y, cudaport_threads.z}, cudaport_lane, cudaport_variables, cudaport_shared};
 #define CUDAPORT_THREAD_WORDS \
     const uint3 blockIdx = cudaport_here.block, gridDim = cudaport_here.grid; \
     const uint3 threadIdx = cudaport_here.thread_, blockDim = cudaport_here.threads;
@@ -36,7 +37,14 @@ CUDAPORT_POINTER(thread)
 CUDAPORT_POINTER(threadgroup)
 template <typename T> struct pointee<constant T*> { typedef T type; };
 template <typename T> inline constant T* pointer(constant T* p) { return p; }
+
+// row_of<T, 3, 4>::type is T[3][4], and cudaport_rows points to such arrays.
+template <typename T, int... Sizes> struct row_of { typedef T type; };
+template <typename T, int First, int... Sizes> struct row_of<T, First, Sizes...> {
+    typedef typename row_of<T, Sizes...>::type type[First];
+};
 }  // namespace cudaport
+template <typename T, int... Sizes> using cudaport_rows = device typename cudaport::row_of<T, Sizes...>::type*;
 
 // CUDA's vectors. Metal's own have other sizes: its float3 takes 16 bytes, not 12.
 #define CUDAPORT_VECTOR(type, name, align2, align4) \
@@ -106,6 +114,7 @@ CUDAPORT_VECTOR(float, float, 8, 16)
 
 struct cudaport_context {  // What a kernel knows; functions get it if they need it.
     uint3 block, grid, thread_, threads;
+    uint lane;                  // Number in the warp. Metal's simdgroups have 32 threads too, in the same order.
     constant ulong* variables;  // Addresses of the __device__ and __constant__ variables.
     threadgroup char* shared;   // Dynamically sized __shared__ memory.
 };
@@ -127,32 +136,201 @@ using metal::min;
     inline float name(float x, float y) { return metal::name(x, y); } \
     inline float name##f(float x, float y) { return metal::name(x, y); }
 CUDAPORT_MATH1(acos)
+CUDAPORT_MATH1(acosh)
 CUDAPORT_MATH1(asin)
+CUDAPORT_MATH1(asinh)
 CUDAPORT_MATH1(atan)
+CUDAPORT_MATH1(atanh)
 CUDAPORT_MATH1(ceil)
 CUDAPORT_MATH1(cos)
 CUDAPORT_MATH1(cosh)
+CUDAPORT_MATH1(cospi)
 CUDAPORT_MATH1(exp)
+CUDAPORT_MATH1(exp10)
 CUDAPORT_MATH1(exp2)
 CUDAPORT_MATH1(fabs)
 CUDAPORT_MATH1(floor)
 CUDAPORT_MATH1(log)
 CUDAPORT_MATH1(log10)
 CUDAPORT_MATH1(log2)
+CUDAPORT_MATH1(rint)
 CUDAPORT_MATH1(round)
 CUDAPORT_MATH1(rsqrt)
 CUDAPORT_MATH1(sin)
 CUDAPORT_MATH1(sinh)
+CUDAPORT_MATH1(sinpi)
 CUDAPORT_MATH1(sqrt)
 CUDAPORT_MATH1(tan)
 CUDAPORT_MATH1(tanh)
 CUDAPORT_MATH1(trunc)
 CUDAPORT_MATH2(atan2)
 CUDAPORT_MATH2(copysign)
+CUDAPORT_MATH2(fdim)
 CUDAPORT_MATH2(fmax)
 CUDAPORT_MATH2(fmin)
 CUDAPORT_MATH2(fmod)
 CUDAPORT_MATH2(pow)
+
+using metal::isfinite;
+using metal::signbit;
+#define M_PI_F 3.1415926535897932f
+inline float nearbyintf(float x) { return metal::rint(x); }
+inline int lrintf(float x) { return int(metal::rint(x)); }
+inline int lroundf(float x) { return int(metal::round(x)); }
+inline float fmaf(float a, float b, float c) { return metal::fma(a, b, c); }
+inline float fma(float a, float b, float c) { return metal::fma(a, b, c); }
+inline float ldexpf(float x, int e) { return metal::ldexp(x, e); }
+inline float ldexp(float x, int e) { return metal::ldexp(x, e); }
+inline float scalbnf(float x, int e) { return metal::ldexp(x, e); }
+#define CUDAPORT_TWO_RESULTS(memory) \
+    inline void sincosf(float x, memory float* s, memory float* c) { *s = metal::sin(x), *c = metal::cos(x); } \
+    inline void sincos(float x, memory float* s, memory float* c) { sincosf(x, s, c); } \
+    inline void __sincosf(float x, memory float* s, memory float* c) { sincosf(x, s, c); } \
+    inline float modff(float x, memory float* whole) { *whole = metal::trunc(x); return x - *whole; } \
+    inline float frexpf(float x, memory int* e) { int power; const float f = metal::frexp(x, power); *e = power; return f; }
+CUDAPORT_TWO_RESULTS(device)
+CUDAPORT_TWO_RESULTS(thread)
+CUDAPORT_TWO_RESULTS(threadgroup)
+inline float hypotf(float x, float y) {
+    const float a = metal::max(metal::abs(x), metal::abs(y)), b = metal::min(metal::abs(x), metal::abs(y));
+    return a == 0 || isinf(a) ? a : a * metal::sqrt(1 + (b / a) * (b / a));
+}
+inline float cbrtf(float x) {
+    if (x == 0 || !isfinite(x)) return x;
+    const float r = metal::exp2(metal::log2(metal::abs(x)) / 3);
+    return metal::copysign(r - (r - metal::abs(x) / (r * r)) / 3, x);
+}
+inline float expm1f(float x) {  // exp(x) - 1 without losing the digits of a small x.
+    if (metal::abs(x) > 0.5f) return metal::exp(x) - 1;
+    float sum = 1;
+    for (int n = 10; n > 1; --n) sum = 1 + sum * x / n;
+    return sum * x;
+}
+inline float log1pf(float x) {
+    const float y = 1 + x;
+    return y == 1 || isinf(y) ? x : metal::log(y) * (x / (y - 1));
+}
+inline float erfcf(float x);
+inline float erff(float x) {
+    if (metal::abs(x) > 2) return metal::copysign(1 - erfcf(metal::abs(x)), x);
+    float sum = 0;  // The series 2x/sqrt(pi) * exp(-x^2) * (1 + 2x^2/3 * (1 + 2x^2/5 * ...)).
+    for (int n = 24; n > 0; --n) sum = (1 + sum) * 2 * x * x / (2 * n + 1);
+    return 1.1283791671f * x * metal::exp(-x * x) * (1 + sum);
+}
+inline float erfcf(float x) {
+    if (x < 2) return 1 - erff(x);
+    if (x > 11) return 0;
+    float below = x;  // The continued fraction x + (1/2) / (x + 1 / (x + (3/2) / ...)).
+    for (int n = 40; n > 0; --n) below = x + 0.5f * n / below;
+    return 0.5641895835f * metal::exp(-x * x) / below;
+}
+inline float hypot(float x, float y) { return hypotf(x, y); }
+inline float cbrt(float x) { return cbrtf(x); }
+inline float expm1(float x) { return expm1f(x); }
+inline float log1p(float x) { return log1pf(x); }
+inline float erf(float x) { return erff(x); }
+inline float erfc(float x) { return erfcf(x); }
+
+// CUDA's names for single operations and faster versions, which here are the normal ones.
+inline float __fadd_rn(float a, float b) { return a + b; }
+inline float __fsub_rn(float a, float b) { return a - b; }
+inline float __fmul_rn(float a, float b) { return a * b; }
+inline float __fdiv_rn(float a, float b) { return a / b; }
+inline float __fdividef(float a, float b) { return a / b; }
+inline float __frcp_rn(float a) { return 1 / a; }
+inline float __fsqrt_rn(float a) { return metal::sqrt(a); }
+inline float __frsqrt_rn(float a) { return metal::rsqrt(a); }
+inline float __fmaf_rn(float a, float b, float c) { return metal::fma(a, b, c); }
+inline float __saturatef(float a) { return isnan(a) ? 0 : metal::clamp(a, 0.0f, 1.0f); }
+inline float __expf(float a) { return metal::exp(a); }
+inline float __exp10f(float a) { return metal::exp10(a); }
+inline float __logf(float a) { return metal::log(a); }
+inline float __log2f(float a) { return metal::log2(a); }
+inline float __log10f(float a) { return metal::log10(a); }
+inline float __sinf(float a) { return metal::sin(a); }
+inline float __cosf(float a) { return metal::cos(a); }
+inline float __tanf(float a) { return metal::tan(a); }
+inline float __powf(float a, float b) { return metal::pow(a, b); }
+
+// Bits
+inline int __float_as_int(float x) { return as_type<int>(x); }
+inline uint __float_as_uint(float x) { return as_type<uint>(x); }
+inline float __int_as_float(int x) { return as_type<float>(x); }
+inline float __uint_as_float(uint x) { return as_type<float>(x); }
+inline int __popc(uint x) { return metal::popcount(x); }
+inline int __popcll(ulong x) { return int(metal::popcount(x)); }
+inline int __clz(uint x) { return metal::clz(x); }
+inline int __clzll(ulong x) { return int(metal::clz(x)); }
+inline int __ffs(uint x) { return x ? metal::ctz(x) + 1 : 0; }
+inline int __ffsll(ulong x) { return x ? int(metal::ctz(x)) + 1 : 0; }
+inline uint __brev(uint x) { return metal::reverse_bits(x); }
+inline ulong __brevll(ulong x) { return metal::reverse_bits(x); }
+inline int __mulhi(int a, int b) { return metal::mulhi(a, b); }
+inline uint __umulhi(uint a, uint b) { return metal::mulhi(a, b); }
+inline long __mul64hi(long a, long b) { return metal::mulhi(a, b); }
+inline ulong __umul64hi(ulong a, ulong b) { return metal::mulhi(a, b); }
+inline uint __sad(int a, int b, uint c) { return c + metal::absdiff(a, b); }
+inline uint __usad(uint a, uint b, uint c) { return c + metal::absdiff(a, b); }
+inline uint __byte_perm(uint a, uint b, uint which) {
+    const ulong both = (ulong(b) << 32) | a;
+    uint result = 0;
+    for (int i = 0; i < 4; ++i) result |= uint((both >> (((which >> (4 * i)) & 7) * 8)) & 0xff) << (8 * i);
+    return result;
+}
+template <typename T> inline T __ldg(device const T* p) { return *p; }
+
+// Order of memory operations between threads
+#define CUDAPORT_ALL_MEMORY (metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup)
+inline void __threadfence() {
+    metal::atomic_thread_fence(CUDAPORT_ALL_MEMORY, metal::memory_order_seq_cst, metal::thread_scope_device);
+}
+inline void __threadfence_system() { __threadfence(); }
+inline void __threadfence_block() {
+    metal::atomic_thread_fence(CUDAPORT_ALL_MEMORY, metal::memory_order_seq_cst, metal::thread_scope_threadgroup);
+}
+
+// Warps
+constant int warpSize = 32;
+inline void __syncwarp(uint = ~0u) { metal::simdgroup_barrier(CUDAPORT_ALL_MEMORY); }
+inline uint __activemask() { return uint(metal::simd_vote::vote_t(metal::simd_active_threads_mask())); }
+inline uint __ballot_sync(uint mask, bool vote) { return uint(metal::simd_vote::vote_t(metal::simd_ballot(vote))) & mask; }
+inline int __any_sync(uint mask, bool vote) { return __ballot_sync(mask, vote) != 0; }
+inline int __all_sync(uint mask, bool vote) { return __ballot_sync(mask, !vote) == 0; }
+inline uint __ballot(bool vote) { return __ballot_sync(~0u, vote); }
+inline int __any(bool vote) { return __any_sync(~0u, vote); }
+inline int __all(bool vote) { return __all_sync(~0u, vote); }
+template <typename T> inline T __shfl(cudaport_context, T value, uint lane) {
+    if (sizeof(T) % 4 == 0) {
+        thread uint* parts = (thread uint*)&value;
+        for (uint i = 0; i < sizeof(T) / 4; ++i) parts[i] = metal::simd_shuffle(parts[i], ushort(lane));
+    } else {
+        thread uchar* parts = (thread uchar*)&value;
+        for (uint i = 0; i < sizeof(T); ++i) parts[i] = metal::simd_shuffle(parts[i], ushort(lane));
+    }
+    return value;
+}
+// With a width of 16, 8, 4 or 2, each part of the warp is on its own.
+template <typename T> inline T __shfl(cudaport_context here, T value, uint lane, uint width) {
+    return __shfl(here, value, (here.lane & ~(width - 1)) | (lane & (width - 1)));
+}
+template <typename T> inline T __shfl_xor(cudaport_context here, T value, uint mask, uint width = 32) {
+    const uint lane = here.lane ^ mask;
+    return __shfl(here, value, lane / width > here.lane / width || lane > 31 ? here.lane : lane);
+}
+template <typename T> inline T __shfl_up(cudaport_context here, T value, uint by, uint width = 32) {
+    return __shfl(here, value, here.lane % width < by ? here.lane : here.lane - by);
+}
+template <typename T> inline T __shfl_down(cudaport_context here, T value, uint by, uint width = 32) {
+    return __shfl(here, value, here.lane % width + by >= width ? here.lane : here.lane + by);
+}
+#define CUDAPORT_SHUFFLE(name) \
+    template <typename T> inline T name##_sync(cudaport_context here, uint, T value, uint lane, uint width = 32) { \
+        return name(here, value, lane, width); \
+    }
+CUDAPORT_SHUFFLE(__shfl)
+CUDAPORT_SHUFFLE(__shfl_xor)
+CUDAPORT_SHUFFLE(__shfl_up)
+CUDAPORT_SHUFFLE(__shfl_down)
 
 inline int __mul24(int a, int b) { return ((a << 8) >> 8) * ((b << 8) >> 8); }
 inline uint __umul24(uint a, uint b) { return (a & 0xffffff) * (b & 0xffffff); }
@@ -183,6 +361,31 @@ CUDAPORT_ATOMICS(threadgroup, int)
 CUDAPORT_ATOMICS(threadgroup, uint)
 CUDAPORT_ATOMIC(device, float, atomicAdd, atomic_fetch_add_explicit)
 CUDAPORT_ATOMIC(device, float, atomicExch, atomic_exchange_explicit)
+
+// Atomics that Metal does not have, made with the ones above.
+#define CUDAPORT_UNTIL_UNCHANGED(memory, type, name, next) \
+    inline type name(memory type* p, type value) { \
+        type old = *(memory volatile type*)p; \
+        for (type seen;; old = seen) { \
+            seen = as_type<type>(atomicCAS((memory uint*)p, as_type<uint>(old), as_type<uint>(type(next)))); \
+            if (as_type<uint>(seen) == as_type<uint>(old)) return old; \
+        } \
+    }
+#define CUDAPORT_MORE_ATOMICS(memory) \
+    CUDAPORT_UNTIL_UNCHANGED(memory, uint, atomicInc, old >= value ? 0 : old + 1) \
+    CUDAPORT_UNTIL_UNCHANGED(memory, uint, atomicDec, old == 0 || old > value ? value : old - 1) \
+    CUDAPORT_UNTIL_UNCHANGED(memory, float, atomicMin, metal::fmin(old, value)) \
+    CUDAPORT_UNTIL_UNCHANGED(memory, float, atomicMax, metal::fmax(old, value))
+CUDAPORT_MORE_ATOMICS(device)
+CUDAPORT_MORE_ATOMICS(threadgroup)
+CUDAPORT_UNTIL_UNCHANGED(threadgroup, float, atomicAdd, old + value)
+// 64 bits in two halves: the sum is right once all threads are done, but the old value is not known.
+inline void atomicAdd(device ulong* p, ulong value) {
+    const uint low = uint(value), old = atomicAdd((device uint*)p, low);
+    atomicAdd((device uint*)p + 1, uint(value >> 32) + uint(old + low < old));
+}
+inline void atomicAdd(device long* p, long value) { atomicAdd((device ulong*)p, ulong(value)); }
+inline void atomicSub(device ulong* p, ulong value) { atomicAdd(p, 0 - value); }
 
 // The functions that Thrust programs pass to algorithms.
 namespace thrust {

@@ -52,21 +52,27 @@ Add `CUDAPORT_TRACE=1` before a program to see each kernel run on the GPU.
 
 ## What works
 
-- Kernels launched with `kernel<<<grid, block>>>(...)`, in one or several `.cu` files
-- `blockIdx`, `threadIdx`, `blockDim`, `gridDim`, `__syncthreads()`
-- Fixed-size `__shared__` arrays, structs, constants, templates and `__device__` functions
+- Kernels launched with `kernel<<<grid, block>>>(...)`, in one or several `.cu` files, also
+  template kernels and kernels in namespaces
+- `blockIdx`, `threadIdx`, `blockDim`, `gridDim`, `__syncthreads()`, also in `__device__` functions
+- `__shared__` arrays of fixed and dynamic size, `__device__` and `__constant__` variables
+- `double`, calculated with whole numbers because Apple GPUs do not have it. `+ - * /`,
+  `sqrt`, `fma` and conversions give the same bits as real hardware; functions such as `exp`
+  are very close. It is much slower than `float`.
+- Warp functions such as `__shfl_sync` and `__ballot_sync`, with warps of 32 threads as on NVIDIA
+- `atomicAdd`, `atomicMin`, `atomicCAS` and the other basic atomics on 32-bit numbers, and
+  `atomicAdd` on 64-bit ones
 - Vectors such as `float3`, `int3` and `uchar4`, with CUDA's sizes and `helper_math.h`
-- `atomicAdd`, `atomicMin`, `atomicCAS` and the other basic atomics on 32-bit numbers
 - Thrust's `fill`, `transform`, `reduce`, `exclusive_scan`, `sort` and `sort_by_key` on
   plain pointers with `thrust::device`, including `__device__` lambdas such as `[dt]`
-- Memory functions, events for timing, and CUDA's error reporting
+- Memory that the CPU and GPU share (`cudaMallocManaged`, `cudaMallocHost`), linked lists included
+- Streams, events for timing, and CUDA's error reporting. Streams run in the order of the
+  calls, not at the same time.
 
 ## What does not work yet
 
-- `double`: Apple GPUs have no 64-bit floating point
-- Template kernels, kernels in a namespace, `__device__` and `__constant__` variables
-- Streams, textures, warp functions and dynamically sized `__shared__` memory
-- `thrust::device_vector`, the rest of Thrust, cuBLAS, cuFFT and OpenGL sharing
+- Textures, half precision (`cuda_fp16.h`), kernels inside a class
+- `thrust::device_vector`, the rest of Thrust, CUB, cuBLAS, cuFFT and OpenGL sharing
 
 Two differences that CudaPort cannot report: Apple GPUs ignore a kernel's access outside
 its memory, where NVIDIA's stop with an error, and math functions given an integer, like

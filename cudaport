@@ -44,8 +44,9 @@ BUILTIN_TYPES = VECTOR_TYPES | set(
     "int32_t uint32_t int64_t uint64_t uchar ushort uint ulong double double_cuda".split())
 TYPE_WORDS = {"struct", "class", "union", "enum", "typedef"}
 HOST_ONLY = {"std", "virtual", "FILE", "new", "delete", "__global__"}  # Signs that a type is not for the GPU.
-ATTRIBUTES = {"alignas", "__align__", "__attribute__"}
+ATTRIBUTES = {"alignas", "__align__", "__attribute__", "__launch_bounds__"}
 THREAD_WORDS = {"blockIdx", "blockDim", "threadIdx", "gridDim"}
+WARP_FUNCTIONS = {f"__shfl_{how}" for how in ("sync", "xor_sync", "up_sync", "down_sync", "xor", "up", "down")} | {"__shfl"}
 # Words of device code that Metal writes differently.
 METAL_WORDS = {"__shared__": "threadgroup", "__global__": "", "__device__": "", "__host__": "", "__restrict__": "",
                "__restrict": "", "__forceinline__": "inline", "__inline__": "inline", "__noinline__": "",
@@ -448,19 +449,35 @@ def parse_param(tokens, types):
     if words[0].text == "const" or metal_name(words[0].text) in types:
         if marks:
             kind = {"*": "pointer", "&": "reference"}[words[marks[-1]].text]
-            if [words[i].text for i in marks[-2:]] == ["&", "&"]:
-                raise Refused(words[0], "&& parameters are not supported in device code")
             base, name = words[:marks[-1]], [t for t in words[marks[-1] + 1:] if t.text != "const"]
+            if [words[i].text for i in marks[-2:]] == ["&", "&"]:
+                return Param(tokens, "moved reference", words[:marks[-2]], metal_name(text(name)) if name else "", default)
         elif array is not None:
             kind, base, name = "pointer", words[:array - 1], [words[array - 1]]
+            sizes = array_sizes(words[array:])
+            if sizes:  # T name[][3][4] points to arrays of 3 x 4.
+                base = [words[0]._replace(kind="raw", text="typename cudaport::row_of<"), *base,
+                        *sizes, words[0]._replace(kind="raw", text=">::type")]
     if kind == "reference" and any(t.text == "const" for t in base):
         kind = "const reference"
     return Param(tokens, kind, base, metal_name(text(name)) if name else "", default)
 
 
+def array_sizes(tokens):
+    """For [][3][4], the tokens ', 3, 4': the first size says nothing, because a parameter is always a pointer."""
+    sizes, i = [], closing(tokens, 0) + 1
+    while i < len(tokens) and tokens[i].text == "[":
+        end = closing(tokens, i)
+        sizes += [tokens[i]._replace(kind="punct", text=","), *tokens[i + 1:end]]
+        i = end + 1
+    return sizes
+
+
 def param_text(param, types, space, writable):
     """A parameter in Metal, living in the given memory if it is a pointer or reference."""
     base = to_metal(spaced(param.base), types).strip()
+    if param.kind == "moved reference":
+        return f"thread {base}&& {param.name}{text(param.default)}"
     if param.kind == "const reference" and not writable:
         return f"{base} {param.name}"  # Nothing can change the original meanwhile, so a copy is the same.
     if param.kind == "value":
@@ -469,7 +486,7 @@ def param_text(param, types, space, writable):
 
 
 def can_write(params):
-    return any(p.kind == "reference" or (p.kind == "pointer" and "const" not in [t.text for t in p.base])
+    return any(p.kind in ("reference", "moved reference") or (p.kind == "pointer" and "const" not in [t.text for t in p.base])
                for p in params)
 
 
@@ -515,7 +532,7 @@ def metal_function(item, types, context):
         if p.kind == "pointer" and not about.template:
             names.append(f"cudaport_p{len(names)}")
             base = " ".join(t.text for t in p.base if t.text != "const")
-            if body is not None and p.name and "*" not in base and base != "void":
+            if body is not None and p.name and "*" not in base and base != "void" and "row_of" not in base:
                 checks += (f" static_assert(metal::is_same<typename cudaport::pointee<{names[-1]}>::type, "
                            f"{to_metal(spaced([t for t in p.base if t.text != 'const']), types).strip()}>::value, "
                            f"\"{p.name} points to the wrong type\");")
@@ -527,8 +544,16 @@ def metal_function(item, types, context):
             choices.append([param_text(p, types, "thread", can_write(params))])
     versions = list(itertools.product(*choices))
     if len(versions) > 32:
-        raise Refused(item.solid[0], "a device function with this many reference or template pointer "
-                                     "parameters is not supported yet")
+        # shortcut: then all references are in one memory, and so are all pointers to const and all other pointers.
+        # A call that mixes them does not compile; make only the versions that are called when a program needs it.
+        versions = []
+        for reference, read, write in itertools.product(("device", "thread"), *[("device", "thread", "threadgroup")] * 2):
+            versions.append(tuple(
+                found[0] if len(found) == 1 else
+                param_text(p, types, reference if p.kind == "reference" else
+                           read if "const" in [t.text for t in p.base] else write, True)
+                for p, found in zip(params, choices)))
+        versions = list(dict.fromkeys(versions))
     template = to_metal(about.template, types)
     if names:
         template = "template <" + ", ".join(f"typename {n}" for n in names) + ">"
@@ -557,7 +582,7 @@ class Context:
                                                      "constant" if "__constant__" in item.front else "device")
             elif item.kind == "shared variable":
                 self.shared[item.name] = item
-        special = THREAD_WORDS | {"extern"} | set(self.variables) | set(self.shared)
+        special = THREAD_WORDS | WARP_FUNCTIONS | {"extern"} | set(self.variables) | set(self.shared)
         users = [(items[i], words_in(items[i].tokens) - {"extern" if items[i].solid[0].text == "extern" else ""})
                  for i in needed if items[i].kind in ("function", "directive")]
         found = True
@@ -565,6 +590,7 @@ class Context:
             found = {item.name for item, words in users if item.name not in special and words & special}
             special |= found
             self.functions |= {item.name for item, _ in users if item.kind == "function" and item.name in found}
+        self.functions |= WARP_FUNCTIONS
 
     def pass_on(self, tokens):
         """Hand the context to the functions that need it, and set up dynamically sized __shared__ arrays."""
@@ -702,12 +728,19 @@ def parse_kernel(item):
         words = solid(group)
         if [t.text for t in words] == ["void"]:
             continue
+        equals = next((i for i, t in enumerate(words) if t.text == "="), len(words))
+        default, words = words[equals:], words[:equals]
         for t in words:
-            if t.text in ("&", "[", "="):
-                raise Refused(t, f"kernel parameter with '{t.text}' is not supported yet")
+            if t.text == "&":
+                raise Refused(t, "kernel parameter with '&' is not supported yet")
+        array = next((i for i, t in enumerate(words) if t.text == "["), None)
+        if array:
+            base, name, sizes = words[:array - 1], words[array - 1], array_sizes(words[array:])
+            word = lambda t, kind="punct": name._replace(kind=kind, text=t)
+            words = [word("cudaport_rows", "word"), word("<"), *base, *sizes, word(">"), name] if sizes else [*base, word("*"), name]
         if len(words) < 2 or words[-1].kind != "word" or words[-1].text in BUILTIN_TYPES:
             words.append(words[-1]._replace(kind="word", text=f"cudaport_unused{len(params)}"))
-        params.append(Param(words, None, None, words[-1].text, None))
+        params.append(Param(words, None, None, words[-1].text, default))
     body = next((i for i in range(end, len(item.tokens)) if item.tokens[i].text == "{"), None)
     return Kernel(item.front[-1], template, params, None if body is None else item.tokens[body:])
 
@@ -928,7 +961,7 @@ def translate(path, folders, defines):
             metal.append("\n}\n" if spaces and namespaces.pop() is not None and spaces.pop() else "")
         elif item.kind == "kernel":
             kernel = kernels[i]
-            listed = ", ".join(text(spaced(p.tokens)) for p in kernel.params)
+            listed = ", ".join(text(spaced([*p.tokens, *p.default])) for p in kernel.params)
             words = " ".join(w for w in item.front[:-1] if w not in ("__global__", "void"))
             before = text(item.tokens[:item.tokens.index(item.solid[0])])
             code = f"{before}{text(item.about.template)} {words} void {kernel.name}({listed})"

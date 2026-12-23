@@ -253,4 +253,9 @@ struct Step {  // One kernel to run. An empty block means that grid counts threa
 void configure(dim3 grid, dim3 block, size_t shared = 0, cudaStream_t stream = nullptr);
 void launch(const Module& module, const char* kernel, const void* arguments, size_t size);
 cudaError_t run(const Module& module, const Step* steps, size_t count);  // One after another.
+template <typename T, int... Sizes> struct row_of { using type = T; };  // T[3][4] for T, 3, 4.
+template <typename T, int First, int... Sizes> struct row_of<T, First, Sizes...> {
+    using type = typename row_of<T, Sizes...>::type[First];
+};
 }  // namespace cudaport
+template <typename T, int... Sizes> using cudaport_rows = typename cudaport::row_of<T, Sizes...>::type*;
