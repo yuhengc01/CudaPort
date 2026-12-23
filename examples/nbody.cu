@@ -47,6 +47,9 @@ int main() {
     cudaMalloc(&gpu_stars, count * sizeof(Star));
     cudaMalloc(&gpu_pulls, count * sizeof(Pull));
     cudaMemcpy(gpu_stars, stars.data(), count * sizeof(Star), cudaMemcpyHostToDevice);
+    auto setup = std::chrono::steady_clock::now();
+    gravity<<<1, 1>>>(gpu_stars, gpu_pulls, 0);  // No stars: the Mac prepares a kernel the first time it is used.
+    cudaDeviceSynchronize();
     auto start = std::chrono::steady_clock::now();
     gravity<<<(count + 255) / 256, 256>>>(gpu_stars, gpu_pulls, count);
     cudaMemcpy(pulls.data(), gpu_pulls, count * sizeof(Pull), cudaMemcpyDeviceToHost);
@@ -69,7 +72,8 @@ int main() {
     auto end = std::chrono::steady_clock::now();
     auto ms = [](auto time) { return std::chrono::duration<double, std::milli>(time).count(); };
     const cudaError_t error = cudaGetLastError();
-    std::printf("nbody: %d stars, largest error %.1e of the pull, GPU %.0f ms, one CPU core %.0f ms, %s\n",
-                count, worst, ms(middle - start), ms(end - middle), cudaGetErrorString(error));
+    std::printf("nbody: %d stars, largest error %.1e of the pull, GPU %.0f ms (after %.0f ms of setup), "
+                "one CPU core %.0f ms, %s\n",
+                count, worst, ms(middle - start), ms(start - setup), ms(end - middle), cudaGetErrorString(error));
     return !(worst < 1e-4) || error;
 }
