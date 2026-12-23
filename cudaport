@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Compile a CUDA C++ file (.cu) into a Mac program whose kernels run on the Apple GPU.
+
+The file is split into top-level items. Kernels, and whatever they use, are
+rewritten as Metal; everything else stays ordinary C++. Anything that cannot be
+translated faithfully is refused with a line number, never guessed.
+"""
+import argparse
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+from collections import namedtuple
+
+RUNTIME = pathlib.Path(__file__).resolve().parent / "runtime"
+Token = namedtuple("Token", "kind text line")
+Param = namedtuple("Param", "tokens name")
+
+TOKEN = re.compile(r"""
+    (?P<space>\s+|//[^\n]*|/\*.*?\*/)
+  | (?P<directive>\#(?:\\\n|[^\n])*)
+  | (?P<string>R"(?P<delim>[^()\\\s]*)\(.*?\)(?P=delim)"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')
+  | (?P<number>\.?\d(?:[eEpP][+-]|[\w.'])*)
+  | (?P<word>[A-Za-z_]\w*)
+  | (?P<punct><<<|>>>|.)
+""", re.X | re.S)
+
+BUILTIN_TYPES = set("void bool char short int long float unsigned signed size_t int8_t uint8_t "
+                    "int16_t uint16_t int32_t uint32_t int64_t uint64_t uchar ushort uint ulong".split())
+# Ordinary names in CUDA that are keywords in Metal; device code gets them with a suffix.
+RESERVED = re.compile(r"\b(kernel|vertex|fragment|device|constant|thread|threadgroup|threadgroup_imageblock|"
+                      r"object_data|ray_data|half|bfloat|as_type|coherent)\b")
+VECTOR_TYPE = re.compile(r"(make_)?(u?(char|short|int|long|longlong)|float|double)[1-4]$")
+
+
+class Refused(Exception):
+    def __init__(self, line, message):
+        super().__init__(message)
+        self.line = line
+
+
+def tokenize(source):
+    line = 1
+    for match in TOKEN.finditer(source):
+        yield Token(match.lastgroup, match.group(), line)
+        line += match.group().count("\n")
+
+
+def text(tokens):
+    return "".join(t.text for t in tokens)
+
+
+def metal_name(name):
+    return RESERVED.sub(r"\1_cuda", name)
+
+
+def solid(tokens):
+    return [t for t in tokens if t.kind != "space"]
+
+
+def head(item):
+    """Tokens before the first '(', '{' or '=': the qualifiers, type and name."""
+    result = []
+    for t in solid(item):
+        if t.text in ("(", "{", "="):
+            break
+        result.append(t)
+    return result
+
+
+def split_items(tokens):
+    """Split a file into top-level items. Joined back together they are the file."""
+    item, depth = [], 0
+    for t in tokens:
+        item.append(t)
+        if t.kind == "directive" and depth == 0 and len(solid(item)) == 1:
+            yield item
+            item = []
+        elif t.text in ("(", "[", "{"):
+            depth += 1
+        elif t.text in (")", "]", "}"):
+            depth -= 1
+            if t.text == "}" and depth == 0:
+                before = solid(item)
+                opener = next(x.text for x in before if x.text in ("(", "{", "="))
+                is_type = any(x.text in ("struct", "class", "union", "enum", "typedef") for x in head(item))
+                if opener == "(" or (opener == "{" and not is_type):
+                    yield item
+                    item = []
+        elif t.text == ";" and depth == 0:
+            yield item
+            item = []
+    if item:
+        yield item
+
+
+def closing(tokens, start):
+    """Index of the bracket that closes tokens[start]."""
+    depth = 0
+    for i in range(start, len(tokens)):
+        if tokens[i].text in ("(", "[", "{"):
+            depth += 1
+        elif tokens[i].text in (")", "]", "}"):
+            depth -= 1
+            if depth == 0:
+                return i
+    raise Refused(tokens[start].line, "unbalanced brackets")
+
+
+def check_device_code(tokens):
+    """Refuse code that Metal would accept but compute differently, or that has no equivalent yet."""
+    words = solid(tokens)
+    for before, t in zip([None] + words, words):
+        if t.text == "double":
+            raise Refused(t.line, "double is not supported: Apple GPUs have no 64-bit floating point")
+        if t.kind == "number" and not t.text.lower().startswith("0x") \
+                and re.search(r"[.eE]", t.text) and t.text[-1] not in "fF":
+            raise Refused(t.line, f"{t.text} is a double, which Apple GPUs do not have; write {t.text}f "
+                                  "if single precision is enough")
+        if t.kind == "word" and VECTOR_TYPE.match(t.text):
+            raise Refused(t.line, f"{t.text} is not supported yet")
+        if t.text == "__shared__" and before is not None and before.text == "extern":
+            raise Refused(t.line, "dynamically sized __shared__ memory is not supported yet")
+
+
+def to_metal(tokens, types):
+    """Rewrite device code as Metal. Metal pointers must name an address space; ours is 'device'."""
+    tokens = [t._replace(text=metal_name(t.text)) if t.kind == "word" else t for t in tokens]
+    out, i = [], 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t.kind == "directive" and t.text[1:].split()[:1] == ["pragma"]:
+            i += 1
+            continue
+        if t.kind != "word" or (t.text not in types and t.text != "const"):
+            out.append({"__shared__": "threadgroup", "__global__": "", "__device__": "", "__host__": "",
+                        "__forceinline__": "inline"}.get(t.text, t.text))
+            i += 1
+            continue
+        # A run of type words: 'const unsigned long long', 'Body', ...
+        end = i
+        while end < len(tokens) and (tokens[end].kind == "space" or tokens[end].text in types
+                                     or tokens[end].text == "const"):
+            end += 1
+        run = re.sub(r"\blong\s+long\b", "long", text(tokens[i:end]))
+        stars = 0
+        while end < len(tokens) and tokens[end].text == "*":
+            run += "* " if stars == 0 else "device * "
+            stars += 1
+            end += 1
+        out.append(("device " if stars else "") + run)
+        i = end
+    return "".join(out)
+
+
+def parse_kernel(item):
+    """Return (name, params, body) of a __global__ function; body is None for a declaration."""
+    line = solid(item)[0].line
+    words = [t.text for t in head(item)]
+    if "template" in words:
+        raise Refused(line, "template kernels are not supported yet")
+    if "void" not in words:
+        raise Refused(line, "a __global__ function must return void")
+    name = words[-1]
+    start = next(i for i, t in enumerate(item) if t.text == "(")
+    end = closing(item, start)
+    groups, depth = [[]], 0
+    for t in solid(item[start + 1:end]):
+        depth += (t.text in ("(", "<")) - (t.text in (")", ">"))
+        if t.text == "," and depth == 0:
+            groups.append([])
+        else:
+            groups[-1].append(t)
+    params = []
+    for group in groups:
+        if [t.text for t in group] in ([], ["void"]):
+            continue
+        for t in group:
+            if t.text in ("&", "[", "=", "<"):
+                raise Refused(t.line, f"kernel parameter with '{t.text}' is not supported yet")
+        spaced = [x for t in group for x in (t, Token("space", " ", t.line))]
+        params.append(Param(spaced, group[-1].text))
+    body = next((i for i in range(end, len(item)) if item[i].text == "{"), None)
+    return name, params, None if body is None else item[body:]
+
+
+def defined_name(item):
+    """Name a non-kernel item gives to device code, or None if device code cannot use it."""
+    words = solid(item)
+    if not words:
+        return None
+    if words[0].kind == "directive":
+        match = re.match(r"#\s*define\s+(\w+)", words[0].text)
+        return match and match.group(1)
+    front = [t.text for t in head(item)]
+    if "__device__" in front:
+        return front[-1]
+    for keyword in ("struct", "union", "enum"):
+        if front[0] == keyword and len(front) > 1:
+            return front[2] if front[1] == "class" else front[1]
+    if front[0] == "typedef":
+        return words[-2].text
+    if front[0] == "using" and len(front) > 1:
+        return front[1]
+    if ("const" in front or "constexpr" in front) and any(t.text == "=" for t in words):
+        return front[front.index("[") - 1] if "[" in front else front[-1]
+    return None
+
+
+def replace_launches(tokens):
+    """kernel<<<grid, block>>>(args)  ->  (configure(grid, block), kernel(args))"""
+    out, i = [], 0
+    while i < len(tokens):
+        if tokens[i].text != "<<<":
+            out.append(tokens[i].text)
+            i += 1
+            continue
+        line = tokens[i].line
+        end = next((j for j in range(i, len(tokens)) if tokens[j].text == ">>>"), None)
+        call = end and next((j for j in range(end + 1, len(tokens)) if tokens[j].kind != "space"), None)
+        if not call or tokens[call].text != "(":
+            raise Refused(line, "cannot read this kernel launch")
+        while out and not out[-1].strip():
+            out.pop()
+        if not out or not re.match(r"[A-Za-z_]\w*$", out[-1]):
+            raise Refused(line, "only launches of a plainly named kernel are supported yet")
+        name, last = out.pop(), closing(tokens, call)
+        out.append(f"(::cudaport::configure({text(tokens[i + 1:end])}), {name}"
+                   f"{replace_launches(tokens[call:last + 1])})")
+        i = last + 1
+    return "".join(out)
+
+
+def translate(source, filename):
+    """Return the C++ host program, with the Metal kernels embedded in it."""
+    items = list(split_items(tokenize(source)))
+    kernels = {i: parse_kernel(item) for i, item in enumerate(items)
+               if any(t.text == "__global__" for t in head(item))}
+    for i, item in enumerate(items):
+        stray = next((t for t in item if t.text == "__global__"), None)
+        if i not in kernels and stray:
+            raise Refused(stray.line, "kernels inside a namespace, class or extern block are not supported yet")
+
+    # Follow names from the kernels to everything they use.
+    names = {i: defined_name(item) for i, item in enumerate(items) if i not in kernels}
+    needed = {i for i, (_, _, body) in kernels.items() if body is not None}
+    pending = list(needed)
+    while pending:
+        used = {w for t in items[pending.pop()]
+                for w in (re.findall(r"[A-Za-z_]\w*", t.text) if t.kind in ("word", "directive") else ())}
+        found = {i for i, name in names.items() if name in used} - needed
+        needed |= found
+        pending += found
+    types = BUILTIN_TYPES | {metal_name(names[i]) for i in needed if i in names and solid(items[i])[0].text in
+                             ("struct", "union", "enum", "typedef", "using")}
+
+    def at(item):
+        return f'\n#line {item[0].line} "{filename}"\n'
+
+    metal = [(RUNTIME / "kernel_prelude.metal").read_text()]
+    host = ['#include "cuda_runtime.h"\n']
+    for i, item in enumerate(items):
+        first = solid(item)[:1]
+        if first and first[0].kind == "directive":
+            if re.match(r"#\s*(if|ifdef|ifndef|elif|else|endif|undef)\b", first[0].text) or i in needed:
+                check_device_code(list(tokenize(re.sub(r"^#\s*define\s+\w+", "", first[0].text))) if i in needed else [])
+                metal.append("\n" + metal_name(first[0].text) + "\n")
+            host.append(text(item))
+            continue
+        if i in needed:
+            check_device_code(item)
+        if i not in kernels:
+            if i in needed:
+                code = to_metal(item, types)
+                if any(t.text == "=" for t in solid(item)) and "__device__" not in [t.text for t in head(item)] \
+                        and solid(item)[0].text not in ("struct", "union", "enum", "using"):
+                    code = "constant " + re.sub(r"\b(static|const|constexpr)\b", "", code)
+                metal.append(at(item) + code)
+            front = [t.text for t in head(item)]
+            if "__device__" in front and "__host__" not in front:
+                host.append("\n" * text(item).count("\n"))
+            else:
+                host.append(replace_launches(item))
+            continue
+
+        name, params, body = kernels[i]
+        signature = ", ".join(text(p.tokens) for p in params)
+        if body is None:
+            host.append(f"{at(item)}void {name}({signature});{at(items[i + 1]) if i + 1 < len(items) else ''}")
+            continue
+        fields = " ".join(f"{to_metal(p.tokens, types)};" for p in params)
+        copies = " ".join(f"{to_metal(p.tokens, types)} = cudaport_args.{metal_name(p.name)};" for p in params)
+        gpu_name = metal_name(name)
+        metal.append(f"\nstruct {gpu_name}_args {{ {fields} char cudaport_end; }};\n"
+                     f"kernel void {gpu_name}(constant {gpu_name}_args& cudaport_args [[buffer(0)]],\n"
+                     "    uint3 blockIdx [[threadgroup_position_in_grid]], uint3 gridDim [[threadgroups_per_grid]],\n"
+                     "    uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockDim [[threads_per_threadgroup]]) {\n"
+                     f"{copies}{at(body)}{to_metal(body, types)}\n}}\n")
+        # On the host a kernel is a function that packs its arguments and launches itself.
+        host_fields = " ".join(f"{text(p.tokens)};" for p in params)
+        values = "".join(f"{p.name}, " for p in params)
+        host.append(f"{at(item)}void {name}({signature}) {{ struct {{ {host_fields} char cudaport_end; }} "
+                    f"cudaport_args = {{{values}0}}; "
+                    f'::cudaport::launch("{gpu_name}", &cudaport_args, sizeof cudaport_args); }}')
+        host.append(at(items[i + 1]) if i + 1 < len(items) else "\n")
+    host.insert(1, f'static ::cudaport::Module cudaport_module(R"cudaport_msl({"".join(metal)})cudaport_msl");\n'
+                   f'#line 1 "{filename}"\n')
+    return "".join(host)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Compile a CUDA .cu file to run on the Apple GPU.")
+    parser.add_argument("source", type=pathlib.Path)
+    parser.add_argument("-o", dest="output", type=pathlib.Path, required=True)
+    args = parser.parse_args()
+    try:
+        program = translate(args.source.read_text(), args.source.name)
+    except Refused as refused:
+        sys.exit(f"{args.source}:{refused.line}: error: {refused}")
+    with tempfile.TemporaryDirectory() as folder:
+        generated = pathlib.Path(folder) / "program.cpp"
+        generated.write_text(program)
+        built = pathlib.Path(folder) / "program"
+        if subprocess.run(["clang++", "-std=c++17", "-O2", "-fobjc-arc", f"-I{RUNTIME}", f"-I{args.source.parent}",
+                           generated, RUNTIME / "runtime.mm", "-framework", "Metal", "-framework", "Foundation",
+                           "-o", built]).returncode:
+            sys.exit(f"{args.source}: error: the CPU side did not compile")
+        # Metal compiles kernels when a program starts; do it once now so mistakes show up here.
+        if subprocess.run([built], env={**os.environ, "CUDAPORT_CHECK": "1"}).returncode:
+            sys.exit(f"{args.source}: error: the GPU side did not compile")
+        args.output.write_bytes(built.read_bytes())
+        args.output.chmod(0o755)
+
+
+if __name__ == "__main__":
+    main()
