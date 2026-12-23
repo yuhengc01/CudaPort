@@ -32,9 +32,10 @@ refuse double_vector "double3 is not supported" '__global__ void k(double3* x) {
 refuse capture_all "must name each variable" 'int main2(int a) { auto f = [=] __device__(int x) { return x + a; }; return 0; }' &
 refuse wrong_pointer "points to the wrong type" \
     '__device__ int f(int* p) { return *p; } __global__ void k(float* x) { x[0] = f((int*)x) + f(x); }' &
-refuse device_variable "variables are not supported yet" '__device__ int v; __global__ void k(int* x) { x[0] = v; }' &
-refuse template "template kernels" 'template <typename T> __global__ void k(T* x) {}' &
-refuse namespace "inside a namespace" 'namespace a { __global__ void k(int* x) {} }' &
+refuse template_double "double is not supported" \
+    'template <typename T> __global__ void k(T* x) { x[0] = 1; } void f(double* x) { k<<<1, 1>>>(x); }' &
+refuse class_kernel "inside a class" 'struct A { __global__ void k(int* x) {} };' &
+refuse thread_in_struct "not in structs" 'struct A { __device__ int f() { return threadIdx.x; } }; __global__ void k(int* x) { A a; x[0] = a.f(); }' &
 refuse unknown_function "the GPU side did not compile" '__global__ void k(int* x) { x[0] = missing(1); }' &
 wait
 [ ! -e "$work/failed" ] && echo "All tests passed." || { echo "Some tests failed."; exit 1; }

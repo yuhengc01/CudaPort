@@ -64,6 +64,15 @@ struct Metal {
     }
     static std::string declaration() { return ""; }
 };
+template <>
+struct Metal<double> {
+    template <typename Never = void>
+    static std::string name() {
+        static_assert(!std::is_void_v<Never>, "double is not supported: Apple GPUs have no 64-bit floating point");
+        return "";
+    }
+    static std::string declaration() { return ""; }
+};
 template <typename T>
 struct Metal<T*> {
     static std::string name() { return "device " + Metal<T>::name() + "*"; }
@@ -80,6 +89,35 @@ struct Metal<Lambda<Tag, Captures...>> {
         return "#ifndef " + defined + "\n#define " + defined + "\nstruct " + name() + " { " + fields + Tag::code +
                "};\n#endif\n";
     }
+};
+
+// A template kernel, for the types and values that the program launches it with.
+template <typename T>
+struct Type {
+    static std::string name() { return Metal<T>::name(); }
+};
+template <auto value>
+struct Value {
+    static std::string name() {
+        using T = decltype(value);
+        static_assert(std::is_integral_v<T> || std::is_enum_v<T>, "only types and whole numbers can be template arguments");
+        if constexpr (std::is_enum_v<T>)
+            return "(" + Metal<T>::name() + ")" + std::to_string((long long)value);
+        else
+            return "(" + Metal<std::remove_cv_t<T>>::name() + ")" + std::to_string(value);
+    }
+};
+template <const Module& module, typename Tag, typename... Given>
+struct Instance {
+    static const char* add() {
+        std::string given;
+        ((given += (given.empty() ? "" : ", ") + Given::name()), ...);
+        const std::string kernel = std::string(Tag::path) + "<" + given + ">";
+        static const std::string unique = add_kernel(
+            module, Tag::name, "template [[host_name(\"CUDAPORT_NAME\")]] kernel decltype(" + kernel + ") " + kernel + ";\n");
+        return unique.c_str();
+    }
+    static inline const char* const registered = add();  // Before main, so that all kernels are compiled together.
 };
 
 // A kernel with the code and argument names in Body, for these argument types. In the code, i is the

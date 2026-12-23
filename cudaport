@@ -22,6 +22,8 @@ DEVICE_HEADERS = {"helper_math.h"}  # Headers in RUNTIME with functions that ker
 Token = namedtuple("Token", "kind text line file")
 Signature = namedtuple("Signature", "template front opener at")
 Param = namedtuple("Param", "tokens kind base name default")
+Kernel = namedtuple("Kernel", "name template params body")
+Variable = namedtuple("Variable", "name index memory")
 Lambda = namedtuple("Lambda", "name captures params body end")
 
 TOKEN = re.compile(r"""
@@ -40,8 +42,13 @@ BUILTIN_TYPES = VECTOR_TYPES | set(
     "int32_t uint32_t int64_t uint64_t uchar ushort uint ulong".split())
 OTHER_VECTOR = re.compile(r"(make_)?((u?(char|short|int|long|longlong)|float|double)[1-4])$")
 TYPE_WORDS = {"struct", "class", "union", "enum", "typedef"}
+HOST_ONLY = {"std", "virtual", "FILE", "new", "delete", "__global__"}  # Signs that a type is not for the GPU.
 ATTRIBUTES = {"alignas", "__align__", "__attribute__"}
 THREAD_WORDS = {"blockIdx", "blockDim", "threadIdx", "gridDim"}
+# Words of device code that Metal writes differently.
+METAL_WORDS = {"__shared__": "threadgroup", "__global__": "", "__device__": "", "__host__": "", "__restrict__": "",
+               "__restrict": "", "__forceinline__": "inline", "__inline__": "inline", "__noinline__": "",
+               "__align__": "alignas", "NULL": "nullptr"}
 # Ordinary names in CUDA that are keywords in Metal; device code gets them with a suffix.
 RESERVED = re.compile(r"\b(kernel|vertex|fragment|device|constant|thread|threadgroup|threadgroup_imageblock|"
                       r"object_data|ray_data|half|bfloat|as_type|coherent)\b")
@@ -206,6 +213,8 @@ class Item:
             if self.about.opener == "(" and "__constant__" not in front:
                 return "function", "operator" if "operator" in front else front[-1]
             return "device variable", variable
+        if "__shared__" in front:
+            return "shared variable", variable
         if front[0] in ("struct", "class", "union", "enum") and len(front) > 1 and self.about.opener == "{":
             return "type", front[2] if front[1] in ("class", "struct") and len(front) > 2 else front[1]
         if front[0] == "typedef":
@@ -298,10 +307,9 @@ def check_device_code(tokens, in_kernel=True):
         vector = t.kind == "word" and OTHER_VECTOR.match(t.text)
         if vector and vector.group(2) not in VECTOR_TYPES:
             raise RefusedVector(t, f"{vector.group(2)} is not supported")
-        if t.text == "__shared__" and before is not None and before.text == "extern":
-            raise Refused(t, "dynamically sized __shared__ memory is not supported yet")
         if t.text in THREAD_WORDS and not in_kernel:
-            raise Refused(t, f"{t.text} can only be used directly inside a kernel for now; pass it as an argument")
+            raise Refused(t, f"{t.text} can only be used in kernels and __device__ functions for now, not in structs "
+                             "or lambdas; pass it as an argument")
 
 
 def to_metal(tokens, types, in_function=False):
@@ -316,8 +324,10 @@ def to_metal(tokens, types, in_function=False):
             i += 1
             continue
         if t.kind != "word" or t.text not in type_words:
-            out.append({"__shared__": "threadgroup", "__global__": "", "__device__": "", "__host__": "",
-                        "__forceinline__": "inline", "__align__": "alignas"}.get(t.text, t.text))
+            code = METAL_WORDS.get(t.text, t.text)
+            if t.kind == "number":
+                code = re.sub(r"(?i)ll", "l", code)
+            out.append(code)
             i += 1
             continue
         # A run of type words: 'const unsigned long long', 'Body', ...
@@ -327,9 +337,15 @@ def to_metal(tokens, types, in_function=False):
         run = re.sub(r"\blong\s+long\b", "long", text(tokens[i:end]))
         if end < len(tokens) and tokens[end].text == "&":
             name = next_solid(tokens, end + 1)
-            if in_function and tokens[name:] and tokens[name].kind == "word" \
-                    and tokens[next_solid(tokens, name + 1)].text == "=":
-                raise Refused(t, "reference variables in device code are not supported yet; use a copy or a pointer")
+            equals = next_solid(tokens, name + 1)
+            if in_function and equals < len(tokens) and tokens[name].kind == "word" and tokens[equals].text == "=":
+                stop = value_end(tokens, equals + 1)
+                if stop is None or tokens[stop].text != ";":
+                    raise Refused(t, "declare one reference variable at a time in device code")
+                value = to_metal(tokens[equals + 1:stop], types, True)
+                out.append(f"decltype(({value})) {tokens[name].text} = {value}")  # Has the memory in its type.
+                i = stop
+                continue
         stars = 0
         while end < len(tokens) and tokens[end].text == "*":
             stars += 1
@@ -475,9 +491,10 @@ def settle_references(tokens, types):
     return out
 
 
-def metal_function(item, types):
+def metal_function(item, types, context):
     """A __device__ function. CUDA lets its pointers point anywhere, so it is made for every memory."""
     tokens, about = item.tokens, item.about
+    needs_context = item.name in context.functions
     end = closing(tokens, about.at)
     params = [] if text(tokens[about.at + 1:end]).strip() == "void" else [
         parse_param(g, types) for g in split_commas(tokens[about.at + 1:end])]
@@ -508,42 +525,158 @@ def metal_function(item, types):
     if body is None:
         tail = to_metal(tokens[end + 1:], types)
     else:
+        inside = to_metal(settle_references(context.pass_on(tokens[body + 1:]), types), types, True)
         tail = (to_metal(tokens[end + 1:body], types) + "{" + checks + line_of(tokens[body])
-                + to_metal(settle_references(tokens[body + 1:], types), types, True))
-    return "\n".join(f"{template} {head}({', '.join(v)}){tail}" for v in versions)
+                + (f"{context.declare(tokens[body:])} {{{inside} }}" if needs_context else inside))
+    extra = ("cudaport_context cudaport_here",) if needs_context else ()
+    return "\n".join(f"{template} {head}({', '.join(extra + v)}){tail}" for v in versions)
+
+
+class Context:
+    """What kernels know and other functions do not: thread numbers, variables and __shared__ memory.
+
+    Functions that need any of it, or call one that does, get it as an extra first argument.
+    """
+
+    def __init__(self, items, needed, types):
+        self.types = types
+        self.variables, self.shared, self.functions = {}, {}, set()
+        for item in items:
+            if item.kind == "device variable":
+                self.variables[item.name] = Variable(item.name, len(self.variables),
+                                                     "constant" if "__constant__" in item.front else "device")
+            elif item.kind == "shared variable":
+                self.shared[item.name] = item
+        special = THREAD_WORDS | {"extern"} | set(self.variables) | set(self.shared)
+        users = [(items[i], words_in(items[i].tokens) - {"extern" if items[i].solid[0].text == "extern" else ""})
+                 for i in needed if items[i].kind in ("function", "directive")]
+        found = True
+        while found:
+            found = {item.name for item, words in users if item.name not in special and words & special}
+            special |= found
+            self.functions |= {item.name for item, _ in users if item.kind == "function" and item.name in found}
+
+    def pass_on(self, tokens):
+        """Hand the context to the functions that need it, and set up dynamically sized __shared__ arrays."""
+        out, i = [], 0
+        while i < len(tokens):
+            t, after = tokens[i], next_solid(tokens, i + 1)
+            before = next((x.text for x in reversed(out) if x.kind != "space"), "")
+            if t.text == "extern" and after < len(tokens) and tokens[after].text == "__shared__":
+                end = next(j for j in range(after, len(tokens)) if tokens[j].text == ";")
+                out.append(t._replace(kind="raw", text=dynamic_shared(tokens[after + 1:end], self.types)))
+                i = end + 1
+                continue
+            out.append(t)
+            i += 1
+            if t.text in self.functions and before not in (".", "->") and after < len(tokens):
+                if tokens[after].text == "<":
+                    end = closing(tokens, after, ("<", ">"))
+                    out += tokens[i:end + 1]
+                    i, after = end + 1, next_solid(tokens, end + 1)
+                if after < len(tokens) and tokens[after].text == "(":
+                    empty = tokens[next_solid(tokens, after + 1)].text == ")"
+                    out += tokens[i:after + 1] + [t._replace(kind="raw", text="cudaport_here" + ("" if empty else ", "))]
+                    i = after + 1
+        return out
+
+    def in_macro(self, directive):
+        for name in self.functions:
+            directive = re.sub(rf"\b{name}\s*\((\s*\))?", lambda m: f"{name}(cudaport_here" + (")" if m[1] else ", "), directive)
+        return directive
+
+    def declare(self, tokens, in_kernel=False):
+        """Give the thread numbers, variables and __shared__ arrays that this code uses their CUDA names."""
+        words = words_in(tokens)
+        out = ["CUDAPORT_THREAD_WORDS"]
+        for v in self.variables.values():
+            if v.name in words:
+                kind = f"{v.memory} cudaport_type_{v.name}"
+                out.append(f"{kind}& {metal_name(v.name)} = *({kind}*)cudaport_here.variables[{v.index}];")
+        for name, item in self.shared.items():
+            if name in words:
+                start = next(i for i, t in enumerate(item.tokens) if t.text == "__shared__")
+                if "extern" in item.front:
+                    out.append(dynamic_shared(item.tokens[start + 1:-1], self.types))
+                elif in_kernel:
+                    out.append("threadgroup " + to_metal(item.tokens[start + 1:], self.types))
+                else:
+                    raise Refused(item.solid[0], f"{name} is used outside a kernel, which is not supported yet for "
+                                                 "__shared__ variables of a fixed size; pass a pointer to it")
+        return " ".join(out)
+
+
+def dynamic_shared(tokens, types):
+    """'int name[]' without a size: the memory whose size is the third part of <<<grid, block, size>>>."""
+    words = solid(tokens)
+    if [t.text for t in words[-2:]] != ["[", "]"] or any(t.text in ("[", ",") for t in words[:-2]):
+        raise Refused(words[0], "cannot read this dynamically sized __shared__ array")
+    kind = to_metal(spaced(words[:-3]), types).strip()
+    return f"threadgroup {kind}* {metal_name(words[-3].text)} = (threadgroup {kind}*)cudaport_here.shared;"
 
 
 def line_of(token):
     return f'\n#line {token.line} "{token.file}"\n'
 
 
-def metal_item(item, types):
+def metal_item(item, types, context):
     types = types | item.types
     if item.kind == "function":
-        return metal_function(item, types)
-    if item.kind == "device variable":
-        raise Refused(item.solid[0], "__device__ and __constant__ variables are not supported yet")
+        return metal_function(item, types, context)
+    if item.kind == "device variable":  # Only its type: the variable itself is in a buffer.
+        front = [t for t in item.about.front if t.text not in ("static", "inline", "__constant__")]
+        if "extern" in item.front or "," in item.front or "__managed__" in item.front:
+            raise Refused(item.solid[0], "only single __device__ and __constant__ variables that are defined in this "
+                                         "file are supported yet")
+        front = [t._replace(text=f"cudaport_type_{item.name}") if t.text == item.name else t for t in front]
+        return f"typedef {to_metal(spaced(front), types)};".replace("[]", "[1]")
+    if item.kind == "shared variable":
+        return ""  # Each kernel that uses it declares it.
+    for i, t in enumerate(item.solid[:-1]):
+        if t.text in context.functions and item.solid[i + 1].text == "(" and item.solid[i - 1].text not in (".", "->"):
+            raise Refused(t, f"{t.text}() needs to know its thread, so structs cannot call it yet")
     if item.kind == "constant":
         return "constant " + re.sub(r"\b(static|const|constexpr|inline)\b", "", to_metal(item.tokens, types))
     return to_metal(settle_references(item.tokens, types), types)
 
 
-def metal_kernel(item, name, params, body, types):
-    fields = " ".join(f"{to_metal(spaced(p.tokens), types)};" for p in params)
-    copies = " ".join(f"{to_metal(spaced(p.tokens), types)} = cudaport_args.{metal_name(p.name)};" for p in params)
-    return (f"\nstruct {name}_args {{ {fields} char cudaport_end; }};\n"
-            f"kernel void {name}(constant {name}_args& cudaport_args [[buffer(0)]], CUDAPORT_POSITION) {{\n"
-            f"CUDAPORT_THREAD_WORDS {copies}{line_of(body[0])}"
-            f"{to_metal(settle_references(body, types), types, True)}\n}}\n")
+def metal_kernel(kernel, unique, types, context):
+    name, body = metal_name(kernel.name), kernel.body
+    types = types | {metal_name(p.name) for p in kernel.template if p.kind == "type"}
+    fields = " ".join(f"{to_metal(spaced(p.tokens), types)};" for p in kernel.params)
+    copies = " ".join(f"{to_metal(spaced(p.tokens), types)} = cudaport_args.{metal_name(p.name)};" for p in kernel.params)
+    template = label = given = ""
+    if kernel.template:
+        template = "template <" + ", ".join(to_metal(spaced(p.tokens), types) for p in kernel.template) + "> "
+        given = "<" + ", ".join(metal_name(p.name) for p in kernel.template) + ">"
+    else:
+        label = f'[[host_name("{unique}")]] '
+    return (f"\n{template}struct {unique}_args {{ {fields} char cudaport_end; }};\n"
+            f"{template}{label}kernel void {name}(constant {unique}_args{given}& cudaport_args [[buffer(0)]], "
+            f"CUDAPORT_POSITION) {{\nCUDAPORT_HERE {context.declare(body, True)} {{ {copies}{line_of(body[0])}"
+            f"{to_metal(settle_references(context.pass_on(body), types), types, True)} }}\n}}\n")
 
 
 # Kernels, launches and lambdas -------------------------------------------------------------------
 
+def parse_template(item):
+    """The parameters in template <...>: kind is "type" or "value"."""
+    params = []
+    for group in split_commas(solid(item.about.template)[2:-1]):
+        words = solid(group)
+        words = words[:next((i for i, t in enumerate(words) if t.text == "="), len(words))]
+        if len(words) < 2 or words[-1].kind != "word" or any(t.text in (".", "template") for t in words):
+            raise Refused(words[0], "this kind of template parameter is not supported yet for kernels")
+        params.append(Param(words, "type" if words[0].text in ("typename", "class") else "value", None, words[-1].text, None))
+    return params
+
+
 def parse_kernel(item):
-    """Return (name, params, body) of a __global__ function; body is None for a declaration."""
+    """Read a __global__ function; body is None for a declaration."""
     start = item.solid[0]
-    if item.about.template:
-        raise Refused(start, "template kernels are not supported yet")
+    template = parse_template(item)
+    if start.text == "template" and not template:
+        raise Refused(start, "specialized template kernels are not supported yet")
     if "void" not in item.front:
         raise Refused(start, "a __global__ function must return void")
     end = closing(item.tokens, item.about.at)
@@ -556,10 +689,10 @@ def parse_kernel(item):
             if t.text in ("&", "[", "="):
                 raise Refused(t, f"kernel parameter with '{t.text}' is not supported yet")
         if len(words) < 2 or words[-1].kind != "word" or words[-1].text in BUILTIN_TYPES:
-            raise Refused(words[0], "kernel parameters need names")
+            words.append(words[-1]._replace(kind="word", text=f"cudaport_unused{len(params)}"))
         params.append(Param(words, None, None, words[-1].text, None))
     body = next((i for i in range(end, len(item.tokens)) if item.tokens[i].text == "{"), None)
-    return item.front[-1], params, None if body is None else item.tokens[body:]
+    return Kernel(item.front[-1], template, params, None if body is None else item.tokens[body:])
 
 
 def parse_lambda(tokens, i, number):
@@ -623,17 +756,32 @@ def to_host(tokens, lambdas):
             if ahead == [">", ">", ">", "("]:
                 end, call = j, last
                 break
-        while out and not out[-1].strip():
-            out.pop()
         if end is None:
             raise Refused(t, "cannot read this kernel launch")
-        if not out or not re.match(r"[A-Za-z_]\w*$", out[-1]):
-            raise Refused(t, "only launches of a plainly named kernel are supported yet")
-        name, last = out.pop(), closing(tokens, call)
+        name, last = launched_name(out, t), closing(tokens, call)
         out.append(f"(::cudaport::configure({to_host(tokens[i + 1:end], lambdas)}), {name}"
                    f"{to_host(tokens[call:last + 1], lambdas)})")
         i = last + 1
     return "".join(out)
+
+
+def launched_name(out, launch):
+    """Take the kernel's name, such as a::b<int>, off the end of the code before <<<."""
+    name, depth = [], 0
+    while out:
+        last = name[0] if name else ""
+        if depth == 0 and out[-1].strip() and not (
+                out[-1] in (">", ":") or (re.match(r"[A-Za-z_]\w*$", out[-1]) and last in ("", "<", ":"))):
+            break
+        if depth == 0 and not out[-1].strip() and re.match(r"\w", last):
+            break
+        piece = out.pop()
+        depth += (piece == ">") - (piece == "<")
+        if piece.strip() or name:
+            name.insert(0, piece)
+    if not re.match(r"[A-Za-z_:]", "".join(name)):
+        raise Refused(launch, "only launches of a plainly named kernel are supported yet")
+    return "".join(name)
 
 
 # Putting a file together -------------------------------------------------------------------------
@@ -643,19 +791,40 @@ def words_in(tokens):
 
 
 def used_by_kernels(items, kernels, lambdas):
-    """Follow names from the kernels to everything they use. Returns the items, by position."""
+    """Follow names from the kernels to everything they use. Returns the items, by position.
+
+    The second result has items that a template kernel or Thrust call may turn out to need, when
+    it gets a type that no kernel mentions: for each, the names of those types.
+    """
     named = {}
     for i, item in enumerate(items):
         if item.name and i not in kernels:
             named.setdefault(item.name, []).append(i)
-    needed = {i for i, (_, _, body) in kernels.items() if body is not None}
+    needed = {i for i, kernel in kernels.items() if kernel.body is not None}
     for i, item in enumerate(items):
         if item.is_functor():  # Thrust algorithms may use it, which only shows when the host side compiles.
             check_device_code(item.tokens, False)
             needed.add(i)
-    pending = set().union(*(words_in(items[i].tokens) for i in needed), {"operator"},
-                          *(words_in(found.params + found.body) for found in lambdas))
-    seen = set()
+    needed |= follow(set().union(*(words_in(items[i].tokens) for i in needed), {"operator"},
+                                 *(words_in(found.params + found.body) for found in lambdas)), items, named)
+    # Macros that choose between versions of the code must be the same on both sides.
+    conditions = set().union(*(words_in(item.solid) for item in items if item.kind == "directive"
+                               and re.match(r"#\s*(if|elif)", item.directive)))
+    needed |= {i for word in conditions for i in named.get(word, []) if items[i].kind == "directive"}
+    maybe = {}
+    for i, item in enumerate(items):
+        if item.kind == "type" and i not in needed and not HOST_ONLY & {t.text for t in item.solid}:
+            try:
+                for used in follow({item.name}, items, named) - needed:
+                    maybe.setdefault(used, []).append(item.name)
+            except Refused:
+                pass
+    return needed, maybe
+
+
+def follow(pending, items, named):
+    """The items with these names, and whatever they use."""
+    seen, needed = set(), set()
     while pending:
         word = pending.pop()
         seen.add(word)
@@ -667,7 +836,7 @@ def used_by_kernels(items, kernels, lambdas):
                 if item.kind == "directive":
                     code = list(tokenize(re.sub(r"^#\s*define\s+\w+(\([^)]*\))?", "", item.directive), item.file))
                     code = [t._replace(line=item.solid[0].line) for t in code]
-                check_device_code(code, item.kind == "directive")
+                check_device_code(code, item.kind in ("directive", "function"))
                 usable.append(i)
             except RefusedVector as refusal:
                 refusals.append(refusal)
@@ -675,25 +844,21 @@ def used_by_kernels(items, kernels, lambdas):
             raise refusals[0]
         needed |= set(usable)
         pending |= set().union(*(words_in(items[i].tokens) for i in usable)) - seen
-    # Macros that choose between versions of the code must be the same on both sides.
-    conditions = set().union(*(words_in(item.solid) for item in items if item.kind == "directive"
-                               and re.match(r"#\s*(if|elif)", item.directive)))
-    return needed | {i for word in conditions for i in named.get(word, []) if items[i].kind == "directive"}
+    return needed
 
 
 def translate(path, folders, defines):
     """Return the C++ host program for one .cu file, with its Metal kernels embedded."""
     items = Reader(folders).read(path)
-    kernels, spaces, in_namespace = {}, [], []
+    kernels, spaces = {}, []
     for i, item in enumerate(items):
         if item.kind == "close" and spaces:
             spaces.pop()
         elif item.kind == "open":
             spaces.append("namespace" in [t.text for t in item.solid])
-        in_namespace.append(any(spaces))
         stray = next((t for t in item.tokens if t.text == "__global__"), None)
-        if stray and (item.kind != "kernel" or in_namespace[-1]):
-            raise Refused(stray, "kernels inside a namespace or class are not supported yet")
+        if stray and item.kind not in ("kernel", "directive"):
+            raise Refused(stray, "kernels inside a class are not supported yet")
         if item.kind == "kernel":
             kernels[i] = parse_kernel(item)
             check_device_code(item.tokens)
@@ -706,57 +871,83 @@ def translate(path, folders, defines):
                 if found:
                     check_device_code(found.params + found.body, False)
                     lambdas[id(t)] = found
-    needed = used_by_kernels(items, kernels, lambdas.values())
+    needed, maybe = used_by_kernels(items, kernels, lambdas.values())
+    needed |= set(maybe)
     types = BUILTIN_TYPES | {metal_name(items[i].name) for i in needed if items[i].kind == "type"}
+    context = Context(items, needed, types)
+    names = {}  # Each kernel's name in the Metal code, which is not always its own: namespaces can have the same ones.
+    for i, kernel in kernels.items():
+        if kernel.body is not None:
+            unique = metal_name(kernel.name)
+            names[i] = unique if unique not in names.values() else f"{unique}_{i}"
 
     metal = [(RUNTIME / "kernel_prelude.metal").read_text()]
     metal += [f"#define {d.replace('=', ' ', 1) if '=' in d else d + ' 1'}\n" for d in defines]
-    host, position, spaces = [], None, []
+    host, tags, position, spaces, namespaces = [], [], None, [], []
     for i, item in enumerate(items):
         code = text(item.tokens)
         if item.kind == "directive":
             if i in needed or re.match(r"#\s*(if|ifdef|ifndef|elif|else|endif|undef)\b", item.directive):
-                metal.append("\n" + metal_name(item.directive) + "\n")
+                metal.append("\n" + re.sub(r"\blong\s+long\b", "long", context.in_macro(metal_name(item.directive))) + "\n")
             if item.line == 0:  # Added by us, so not a line of any file.
                 host.append(f"\n{code}\n")
                 position = None
                 continue
         elif item.kind == "open":
             spaces.append("namespace" in [t.text for t in item.solid])
+            namespaces.append(text(item.solid[item.front.index("namespace") + 1:-1]) if spaces[-1] else "")
             metal.append(f"\n{text(spaced(item.solid))}\n" if spaces[-1] else "")
         elif item.kind == "close":
-            metal.append("\n}\n" if spaces and spaces.pop() else "")
+            metal.append("\n}\n" if spaces and namespaces.pop() is not None and spaces.pop() else "")
         elif item.kind == "kernel":
-            name, params, body = kernels[i]
-            listed = ", ".join(text(spaced(p.tokens)) for p in params)
+            kernel = kernels[i]
+            listed = ", ".join(text(spaced(p.tokens)) for p in kernel.params)
             words = " ".join(w for w in item.front[:-1] if w not in ("__global__", "void"))
             before = text(item.tokens[:item.tokens.index(item.solid[0])])
-            code = f"{before}{words} void {name}({listed})"
-            if body is None:
+            code = f"{before}{text(item.about.template)} {words} void {kernel.name}({listed})"
+            if kernel.body is None:
                 code += ";"
             else:
-                metal.append(metal_kernel(item, metal_name(name), params, body, types))
+                metal.append(metal_kernel(kernel, names[i], types, context))
+                name = f'"{names[i]}"'
+                if kernel.template:  # One Metal kernel for each combination that the program uses.
+                    spaces_now = [s for s in namespaces if s]
+                    path = "::".join([*spaces_now, metal_name(kernel.name)])
+                    given = "".join(f", ::cudaport::Type<{p.name}>" if p.kind == "type" else
+                                    f", ::cudaport::Value<{p.name}>" for p in kernel.template)
+                    tags.append(f'namespace {{ struct cudaport_kernel_{names[i]} {{ static constexpr const char* name = "{names[i]}"; '
+                                f'static constexpr const char* path = "{path}"; }}; }}\n')
+                    name = f"::cudaport::Instance<cudaport_module, ::cudaport_kernel_{names[i]}{given}>::registered"
                 # On the host a kernel is a function that packs its arguments and launches itself.
-                fields = " ".join(f"{text(spaced(p.tokens))};" for p in params)
-                values = "".join(f"{p.name}, " for p in params)
+                fields = " ".join(f"{text(spaced(p.tokens))};" for p in kernel.params)
+                values = "".join(f"{p.name}, " for p in kernel.params)
                 code += (f" {{ struct {{ {fields} char cudaport_end; }} cudaport_args = {{{values}0}}; "
-                         f'::cudaport::launch(cudaport_module, "{metal_name(name)}", &cudaport_args, '
+                         f"::cudaport::launch(cudaport_module, {name}, &cudaport_args, "
                          "sizeof cudaport_args); }")
         else:
             if i in needed:
-                metal.append(line_of(item.tokens[0]) + metal_item(item, types))
+                code = line_of(item.tokens[0]) + metal_item(item, types, context)
+                if i in maybe:
+                    code = f"\n#if {' || '.join(f'defined(CUDAPORT_USES_{name})' for name in maybe[i])}\n{code}\n#endif\n"
+                metal.append(code)
             if item.kind == "function" and "__host__" not in item.front:
                 code = ""
             else:
                 code = to_host(item.tokens, lambdas)
+            if item.kind == "shared variable":
+                code = ""
+            elif item.kind == "device variable" and "extern" not in item.front:
+                code += (f" static ::cudaport::RegisterVariable cudaport_variable_{item.name}"
+                         f"(cudaport_module, &{item.name}, sizeof({item.name}));")
         if code:
             if position != (item.file, item.line):
                 host.append(line_of(item.tokens[0]))
             host.append(code)
             position = (item.file, item.line + code.count("\n"))
     module = f'static ::cudaport::Module cudaport_module(R"cudaport_msl({"".join(metal)})cudaport_msl");\n'
-    tags = "".join(lambda_tag(found, types) for found in lambdas.values())
-    return (f'#include "cuda_runtime.h"\n{module}'
+    tags = "".join([*tags, *(lambda_tag(found, types) for found in lambdas.values())])
+    header = "generated_kernels.h" if "::cudaport::Instance<" in "".join(host) else "cuda_runtime.h"
+    return (f'#include "cuda_runtime.h"\n#include "{header}"\n{module}'
             f"static ::cudaport::RegisterModule cudaport_registered(cudaport_module);\n{tags}{''.join(host)}\n")
 
 

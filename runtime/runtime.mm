@@ -1,5 +1,7 @@
 // CudaPort runtime: the CUDA runtime API on top of Apple's public Metal API.
 #import <Metal/Metal.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 
 #include "cuda_runtime.h"
 
@@ -10,6 +12,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -26,6 +29,14 @@ struct State {
     std::map<uint64_t, id<MTLBuffer>> buffers;  // By GPU address.
     std::vector<id<MTLBuffer>> freed;  // The GPU may still be using these.
     size_t freed_size = 0;
+    std::set<uint64_t> shared;  // Allocations that the CPU sees at their GPU address.
+
+    struct Variable {
+        const void* first_value;
+        size_t size;
+        void* address = nullptr;
+    };
+    std::map<const cudaport::Module*, std::vector<Variable>> variables;
 
     // Launches are added to an open command buffer. Metal does not see which memory they use, so
     // barriers inside a command buffer and an event between them keep everything in order.
@@ -54,6 +65,7 @@ State& state() {
 
 thread_local cudaError_t last_error = cudaSuccess;
 thread_local dim3 grid, block;
+thread_local size_t shared_size;
 
 cudaError_t report(cudaError_t error) {
     if (error != cudaSuccess) last_error = error;
@@ -88,7 +100,10 @@ cudaError_t finish() {
             s.order.signaledValue = s.submissions;  // Whatever still waits for the failed work must not wait forever.
         }
         s.submitted.clear();
-        for (id<MTLBuffer> buffer : s.freed) [s.resident removeAllocation:buffer];
+        for (id<MTLBuffer> buffer : s.freed) {
+            if (s.shared.erase(buffer.gpuAddress)) mach_vm_deallocate(mach_task_self(), buffer.gpuAddress, buffer.length);
+            [s.resident removeAllocation:buffer];
+        }
         if (!s.freed.empty()) [s.resident commit];
         s.freed.clear();
         s.freed_size = 0;
@@ -113,8 +128,20 @@ id<MTLLibrary> library(const cudaport::Module& module) {
     State& s = state();
     __strong id<MTLLibrary>& compiled = s.libraries[&module];
     if (compiled) return compiled;
-    std::string source = module.source;
-    for (const std::string& kernel : s.generated[&module]) source += kernel;
+    // Types that only launches mention are left out of the module unless its generated kernels use them.
+    std::string source, kernels, word;
+    for (const std::string& kernel : s.generated[&module]) kernels += kernel;
+    std::set<std::string> words;
+    for (char c : kernels) {
+        if (std::isalnum((unsigned char)c) || c == '_') {
+            word += c;
+        } else if (!word.empty()) {
+            if (words.insert(word).second && std::strstr(module.source, ("CUDAPORT_USES_" + word + ")").c_str()))
+                source += "#define CUDAPORT_USES_" + word + "\n";
+            word.clear();
+        }
+    }
+    source += module.source + kernels;
     MTLCompileOptions* options = [MTLCompileOptions new];
     // Metal's defaults trade accuracy for speed; CUDA's do not.
     options.mathMode = MTLMathModeSafe;
@@ -135,11 +162,54 @@ id<MTLComputePipelineState> pipeline(const cudaport::Module& module, const char*
     return made;
 }
 
+// Memory for the GPU. If shared, the CPU can use it too, at the same address: Metal gives a buffer different
+// addresses on both sides, so the same memory is mapped a second time, where the GPU sees it.
+void* allocate(size_t size, bool shared) {
+    State& s = state();
+    if (size > s.device.maxBufferLength) return nullptr;
+    if (shared) size = (size + vm_page_size - 1) / vm_page_size * vm_page_size;
+    std::vector<id<MTLBuffer>> misplaced;  // Kept until the end, so that the next try gets another address.
+    for (int tries = 0; tries < 8; ++tries) {
+        id<MTLBuffer> buffer = [s.device newBufferWithLength:size options:MTLResourceStorageModeShared];
+        if (!buffer) return nullptr;
+        if (shared) {
+            mach_vm_address_t address = buffer.gpuAddress;
+            vm_prot_t now, most;
+            if (mach_vm_remap(mach_task_self(), &address, size, 0, VM_FLAGS_FIXED, mach_task_self(),
+                              reinterpret_cast<mach_vm_address_t>(buffer.contents), false, &now, &most,
+                              VM_INHERIT_NONE) != KERN_SUCCESS) {
+                misplaced.push_back(buffer);
+                continue;
+            }
+            s.shared.insert(buffer.gpuAddress);
+        }
+        s.buffers[buffer.gpuAddress] = buffer;
+        [s.resident addAllocation:buffer];
+        [s.resident commit];
+        return reinterpret_cast<void*>(buffer.gpuAddress);
+    }
+    return nullptr;
+}
+
+// The GPU addresses of a module's variables, which get their first values when they are first needed.
+bool variable_addresses(const cudaport::Module& module, std::vector<void*>& addresses) {
+    for (State::Variable& v : state().variables[&module]) {
+        if (!v.address) {
+            if (!(v.address = allocate(v.size, false))) return false;
+            std::memcpy(host_view(v.address, v.size), v.first_value, v.size);
+        }
+        addresses.push_back(v.address);
+    }
+    return addresses.size() <= 512;  // As many as setBytes can pass.
+}
+
 // Adds kernels to the GPU's work, to run after everything before them.
 cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, size_t count) {
     @autoreleasepool {
         State& s = state();
         if (!s.resident) return cudaErrorNoDevice;
+        std::vector<void*> variables;
+        if (!variable_addresses(module, variables)) return cudaErrorMemoryAllocation;
         std::vector<id<MTLComputePipelineState>> pipelines;
         for (const cudaport::Step* step = steps; step != steps + count; ++step) {
             if (step->size > 4096) return cudaErrorInvalidValue;  // The limit in CUDA and in setBytes.
@@ -148,6 +218,8 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
             const dim3 g = step->grid, b = step->block;
             const uint64_t threads = uint64_t(b.x) * b.y * b.z;
             if ((b.x && threads == 0) || threads > pipelines.back().maxTotalThreadsPerThreadgroup || !g.x || !g.y || !g.z)
+                return cudaErrorInvalidConfiguration;
+            if (step->shared + pipelines.back().staticThreadgroupMemoryLength > s.device.maxThreadgroupMemoryLength)
                 return cudaErrorInvalidConfiguration;
         }
 
@@ -161,6 +233,8 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
             const dim3 g = steps[i].grid, b = steps[i].block;
             [s.encoder setComputePipelineState:pipelines[i]];
             [s.encoder setBytes:steps[i].arguments length:steps[i].size atIndex:0];
+            if (!variables.empty()) [s.encoder setBytes:variables.data() length:variables.size() * 8 atIndex:1];
+            if (steps[i].shared) [s.encoder setThreadgroupMemoryLength:(steps[i].shared + 15) / 16 * 16 atIndex:0];
             if (b.x) {
                 [s.encoder dispatchThreadgroups:MTLSizeMake(g.x, g.y, g.z)
                           threadsPerThreadgroup:MTLSizeMake(b.x, b.y, b.z)];
@@ -201,20 +275,32 @@ cudaError_t run_words(const char* kernel, const void* arguments, size_t argument
 
 }  // namespace
 
-cudaError_t cudaMalloc(void** pointer, size_t size) {
+static cudaError_t give_memory(void** pointer, size_t size, bool shared) {
     if (!pointer) return report(cudaErrorInvalidValue);
     *pointer = nullptr;
     if (size == 0) return cudaSuccess;
+    if (!state().resident) return report(cudaErrorNoDevice);
+    std::lock_guard<std::mutex> hold(state().lock);
+    *pointer = allocate(size, shared);
+    return *pointer ? cudaSuccess : report(cudaErrorMemoryAllocation);
+}
+
+cudaError_t cudaMalloc(void** pointer, size_t size) { return give_memory(pointer, size, false); }
+cudaError_t cudaMallocManaged(void** pointer, size_t size, unsigned int) { return give_memory(pointer, size, true); }
+cudaError_t cudaHostAlloc(void** pointer, size_t size, unsigned int) { return give_memory(pointer, size, true); }
+cudaError_t cudaFreeHost(void* pointer) { return cudaFree(pointer); }
+
+cudaError_t cudaMallocPitch(void** pointer, size_t* pitch, size_t width, size_t height) {
+    if (!pitch) return report(cudaErrorInvalidValue);
+    *pitch = (width + 255) / 256 * 256;
+    return cudaMalloc(pointer, *pitch * height);
+}
+
+cudaError_t cudaMemGetInfo(size_t* free, size_t* total) {
+    if (!free || !total) return report(cudaErrorInvalidValue);
     State& s = state();
-    if (!s.resident) return report(cudaErrorNoDevice);
-    std::lock_guard<std::mutex> hold(s.lock);
-    if (size > s.device.maxBufferLength) return report(cudaErrorMemoryAllocation);
-    id<MTLBuffer> buffer = [s.device newBufferWithLength:size options:MTLResourceStorageModeShared];
-    if (!buffer) return report(cudaErrorMemoryAllocation);
-    s.buffers[buffer.gpuAddress] = buffer;
-    [s.resident addAllocation:buffer];
-    [s.resident commit];
-    *pointer = reinterpret_cast<void*>(buffer.gpuAddress);
+    *total = s.device.recommendedMaxWorkingSetSize;
+    *free = *total - std::min<size_t>(*total, s.device.currentAllocatedSize);
     return cudaSuccess;
 }
 
@@ -231,10 +317,14 @@ cudaError_t cudaFree(void* pointer) {
 }
 
 cudaError_t cudaMemcpy(void* to, const void* from, size_t size, cudaMemcpyKind kind) {
-    if (kind < cudaMemcpyHostToHost || kind > cudaMemcpyDeviceToDevice)
-        return report(cudaErrorInvalidMemcpyDirection);
+    if (kind < cudaMemcpyHostToHost || kind > cudaMemcpyDefault) return report(cudaErrorInvalidMemcpyDirection);
     if (size == 0) return cudaSuccess;
     std::lock_guard<std::mutex> hold(state().lock);
+    // Shared memory may be given as either side, so go by where the addresses really are.
+    const bool to_gpu = host_view(to, size), from_gpu = host_view(from, size);
+    if (kind == cudaMemcpyDefault || to_gpu || from_gpu)
+        kind = cudaMemcpyKind((to_gpu || (kind != cudaMemcpyDefault && kind & 1)) |
+                              (from_gpu || (kind != cudaMemcpyDefault && kind & 2)) << 1);
     const uint64_t target = reinterpret_cast<uint64_t>(to), origin = reinterpret_cast<uint64_t>(from);
     if (kind == cudaMemcpyHostToDevice || kind == cudaMemcpyDeviceToDevice) to = host_view(to, size);
     if (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice) from = host_view(from, size);
@@ -276,8 +366,111 @@ cudaError_t cudaDeviceReset() {
     finish();
     [s.resident removeAllAllocations];
     [s.resident commit];
+    for (uint64_t address : s.shared) mach_vm_deallocate(mach_task_self(), address, s.buffers[address].length);
+    s.shared.clear();
     s.buffers.clear();
+    for (auto& [module, variables] : s.variables)
+        for (State::Variable& v : variables) v.address = nullptr;
     last_error = cudaSuccess;
+    return cudaSuccess;
+}
+
+cudaError_t cudaMemcpy2D(void* to, size_t to_pitch, const void* from, size_t from_pitch, size_t width, size_t height,
+                         cudaMemcpyKind kind) {
+    if (width > to_pitch || width > from_pitch) return report(cudaErrorInvalidValue);
+    for (size_t row = 0; row < height; ++row)
+        if (const cudaError_t error = cudaMemcpy(static_cast<char*>(to) + row * to_pitch,
+                                                 static_cast<const char*>(from) + row * from_pitch, width, kind))
+            return error;
+    return cudaSuccess;
+}
+
+cudaError_t cudaMemset2D(void* pointer, size_t pitch, int value, size_t width, size_t height) {
+    if (width > pitch) return report(cudaErrorInvalidValue);
+    for (size_t row = 0; row < height; ++row)
+        if (const cudaError_t error = cudaMemset(static_cast<char*>(pointer) + row * pitch, value, width)) return error;
+    return cudaSuccess;
+}
+
+struct CUstream_st {};
+
+cudaError_t cudaStreamCreate(cudaStream_t* stream) {
+    if (!stream) return report(cudaErrorInvalidValue);
+    *stream = new CUstream_st;
+    return cudaSuccess;
+}
+cudaError_t cudaStreamCreateWithFlags(cudaStream_t* stream, unsigned int) { return cudaStreamCreate(stream); }
+cudaError_t cudaStreamCreateWithPriority(cudaStream_t* stream, unsigned int, int) { return cudaStreamCreate(stream); }
+cudaError_t cudaStreamDestroy(cudaStream_t stream) {
+    if (stream == nullptr || stream == cudaStreamLegacy || stream == cudaStreamPerThread)
+        return report(cudaErrorInvalidResourceHandle);
+    delete stream;
+    return cudaSuccess;
+}
+cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaDeviceSynchronize(); }
+cudaError_t cudaStreamQuery(cudaStream_t) { return cudaDeviceSynchronize(); }
+
+cudaError_t cudaGetDeviceCount(int* count) {
+    if (!count) return report(cudaErrorInvalidValue);
+    *count = state().resident ? 1 : 0;
+    return *count ? cudaSuccess : report(cudaErrorNoDevice);
+}
+cudaError_t cudaGetDevice(int* device) {
+    if (!device) return report(cudaErrorInvalidValue);
+    *device = 0;
+    return cudaSuccess;
+}
+cudaError_t cudaSetDevice(int device) { return device == 0 ? cudaSuccess : report(cudaErrorInvalidDevice); }
+
+cudaError_t cudaGetDeviceProperties(cudaDeviceProp* p, int device) {
+    if (!p) return report(cudaErrorInvalidValue);
+    if (device != 0) return report(cudaErrorInvalidDevice);
+    State& s = state();
+    *p = {};
+    std::snprintf(p->name, sizeof p->name, "%s", s.device.name.UTF8String);
+    p->totalGlobalMem = s.device.recommendedMaxWorkingSetSize;
+    p->sharedMemPerBlock = s.device.maxThreadgroupMemoryLength;
+    p->memPitch = p->totalConstMem = INT32_MAX;
+    p->warpSize = 32;
+    p->maxThreadsPerBlock = p->maxThreadsPerMultiProcessor = 1024;
+    for (int i = 0; i < 3; ++i) p->maxThreadsDim[i] = 1024, p->maxGridSize[i] = INT32_MAX;
+    p->major = 3;  // As in __CUDA_ARCH__.
+    p->multiProcessorCount = 1;  // Metal does not tell how many there are.
+    p->integrated = p->canMapHostMemory = p->concurrentKernels = p->asyncEngineCount = 1;
+    p->unifiedAddressing = p->managedMemory = 1;
+    return cudaSuccess;
+}
+
+cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attribute, int device) {
+    if (!value) return report(cudaErrorInvalidValue);
+    cudaDeviceProp p;
+    if (const cudaError_t error = cudaGetDeviceProperties(&p, device)) return error;
+    switch (attribute) {
+        case cudaDevAttrMaxThreadsPerBlock:
+        case cudaDevAttrMaxThreadsPerMultiProcessor: *value = p.maxThreadsPerBlock; break;
+        case cudaDevAttrMaxBlockDimX:
+        case cudaDevAttrMaxBlockDimY:
+        case cudaDevAttrMaxBlockDimZ: *value = p.maxThreadsDim[0]; break;
+        case cudaDevAttrMaxGridDimX:
+        case cudaDevAttrMaxGridDimY:
+        case cudaDevAttrMaxGridDimZ: *value = p.maxGridSize[0]; break;
+        case cudaDevAttrMaxSharedMemoryPerBlock:
+        case cudaDevAttrMaxSharedMemoryPerBlockOptin: *value = (int)p.sharedMemPerBlock; break;
+        case cudaDevAttrTotalConstantMemory: *value = (int)p.totalConstMem; break;
+        case cudaDevAttrWarpSize: *value = p.warpSize; break;
+        case cudaDevAttrComputeCapabilityMajor: *value = p.major; break;
+        case cudaDevAttrIntegrated:
+        case cudaDevAttrCanMapHostMemory:
+        case cudaDevAttrUnifiedAddressing:
+        case cudaDevAttrManagedMemory:
+        case cudaDevAttrMultiProcessorCount: *value = 1; break;
+        case cudaDevAttrClockRate:
+        case cudaDevAttrMemoryClockRate:
+        case cudaDevAttrComputeCapabilityMinor:
+        case cudaDevAttrPageableMemoryAccess:
+        case cudaDevAttrConcurrentManagedAccess: *value = 0; break;
+        default: return report(cudaErrorInvalidValue);
+    }
     return cudaSuccess;
 }
 
@@ -293,7 +486,8 @@ cudaError_t cudaEventCreate(cudaEvent_t* event) {
 }
 
 cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
-    if (!event || stream) return report(cudaErrorInvalidResourceHandle);
+    (void)stream;
+    if (!event) return report(cudaErrorInvalidResourceHandle);
     std::lock_guard<std::mutex> hold(state().lock);
     const cudaError_t error = finish();  // An event happens when everything launched before it is done.
     *event = {std::chrono::steady_clock::now(), true};
@@ -323,6 +517,20 @@ cudaError_t cudaGetLastError() {
     return error;
 }
 
+cudaError_t cudaPeekAtLastError() { return last_error; }
+
+const char* cudaGetErrorName(cudaError_t error) {
+    switch (error) {
+#define NAME(error) case error: return #error;
+        NAME(cudaSuccess) NAME(cudaErrorInvalidValue) NAME(cudaErrorMemoryAllocation) NAME(cudaErrorInvalidConfiguration)
+        NAME(cudaErrorInvalidSymbol) NAME(cudaErrorInvalidMemcpyDirection) NAME(cudaErrorNoDevice)
+        NAME(cudaErrorInvalidDevice) NAME(cudaErrorInvalidKernelImage) NAME(cudaErrorInvalidResourceHandle)
+        NAME(cudaErrorNotReady) NAME(cudaErrorLaunchFailure) NAME(cudaErrorNotSupported) NAME(cudaErrorUnknown)
+#undef NAME
+    }
+    return "unrecognized error code";
+}
+
 const char* cudaGetErrorString(cudaError_t error) {
     switch (error) {
         case cudaSuccess: return "no error";
@@ -330,6 +538,11 @@ const char* cudaGetErrorString(cudaError_t error) {
         case cudaErrorMemoryAllocation: return "out of memory";
         case cudaErrorInvalidConfiguration: return "invalid configuration argument";
         case cudaErrorInvalidMemcpyDirection: return "invalid copy direction for memcpy";
+        case cudaErrorInvalidSymbol: return "invalid device symbol";
+        case cudaErrorInvalidDevice: return "invalid device ordinal";
+        case cudaErrorNotReady: return "device not ready";
+        case cudaErrorNotSupported: return "operation not supported";
+        case cudaErrorUnknown: return "unknown error";
         case cudaErrorNoDevice: return "no Metal device with residency sets (macOS 15) is available";
         case cudaErrorInvalidKernelImage: return "device kernel image is invalid";
         case cudaErrorInvalidResourceHandle: return "invalid resource handle";
@@ -347,13 +560,34 @@ std::string add_kernel(const Module& module, const std::string& name, const std:
     std::lock_guard<std::mutex> hold(s.lock);
     std::vector<std::string>& kernels = s.generated[&module];
     const std::string unique = "cudaport_" + name + std::to_string(kernels.size());
+    std::string named = code;  // Macros do not reach into strings.
+    if (const size_t at = named.find("CUDAPORT_NAME"); at != std::string::npos) named.replace(at, 13, unique);
     kernels.push_back("\n#define CUDAPORT_KERNEL " + unique + "\n#define CUDAPORT_ARGUMENTS " + unique + "_args\n" +
-                      code + "\n#undef CUDAPORT_KERNEL\n#undef CUDAPORT_ARGUMENTS\n");
+                      named + "\n#undef CUDAPORT_KERNEL\n#undef CUDAPORT_ARGUMENTS\n");
     s.libraries.erase(&module);
     return unique;
 }
 
-void configure(dim3 new_grid, dim3 new_block) {
+RegisterVariable::RegisterVariable(const Module& module, const void* variable, size_t size) {
+    state().variables[&module].push_back({variable, size});
+}
+
+cudaError_t variable_address(void** address, size_t* size, const void* variable) {
+    std::lock_guard<std::mutex> hold(state().lock);
+    for (auto& [module, variables] : state().variables)
+        for (State::Variable& v : variables)
+            if (v.first_value == variable) {
+                std::vector<void*> addresses;
+                if (address && !variable_addresses(*module, addresses)) return report(cudaErrorMemoryAllocation);
+                if (address) *address = v.address;
+                if (size) *size = v.size;
+                return cudaSuccess;
+            }
+    return report(cudaErrorInvalidSymbol);
+}
+
+void configure(dim3 new_grid, dim3 new_block, size_t new_shared, cudaStream_t) {
+    shared_size = new_shared;
     grid = new_grid;
     block = new_block;
 }
@@ -368,7 +602,7 @@ void launch(const Module& module, const char* kernel, const void* arguments, siz
         report(cudaErrorInvalidConfiguration);
         return;
     }
-    const Step step = {kernel, arguments, size, grid, block};
+    const Step step = {kernel, arguments, size, grid, block, shared_size};
     report(run(module, &step, 1));
 }
 

@@ -1,5 +1,6 @@
 // Placed before every translated file: CUDA names on top of Metal's.
 #include <metal_stdlib>
+#pragma clang diagnostic ignored "-Wunused"  // Kernels get everything they might need.
 
 #define __CUDACC__ 1
 #define __CUDA_ARCH__ 300
@@ -9,12 +10,17 @@
     cudaport::metal_uint3 cudaport_block [[threadgroup_position_in_grid]], \
     cudaport::metal_uint3 cudaport_grid [[threadgroups_per_grid]], \
     cudaport::metal_uint3 cudaport_thread [[thread_position_in_threadgroup]], \
-    cudaport::metal_uint3 cudaport_threads [[threads_per_threadgroup]]
+    cudaport::metal_uint3 cudaport_threads [[threads_per_threadgroup]], \
+    constant ulong* cudaport_variables [[buffer(1)]], \
+    threadgroup char* cudaport_shared [[threadgroup(0)]]
+#define CUDAPORT_HERE \
+    const cudaport_context cudaport_here = { \
+        {cudaport_block.x, cudaport_block.y, cudaport_block.z}, {cudaport_grid.x, cudaport_grid.y, cudaport_grid.z}, \
+        {cudaport_thread.x, cudaport_thread.y, cudaport_thread.z}, \
+        {cudaport_threads.x, cudaport_threads.y, cudaport_threads.z}, cudaport_variables, cudaport_shared};
 #define CUDAPORT_THREAD_WORDS \
-    const uint3 blockIdx = {cudaport_block.x, cudaport_block.y, cudaport_block.z}; \
-    const uint3 gridDim = {cudaport_grid.x, cudaport_grid.y, cudaport_grid.z}; \
-    const uint3 threadIdx = {cudaport_thread.x, cudaport_thread.y, cudaport_thread.z}; \
-    const uint3 blockDim = {cudaport_threads.x, cudaport_threads.y, cudaport_threads.z};
+    const uint3 blockIdx = cudaport_here.block, gridDim = cudaport_here.grid; \
+    const uint3 threadIdx = cudaport_here.thread_, blockDim = cudaport_here.threads;
 
 namespace cudaport {
 typedef uint3 metal_uint3;
@@ -68,6 +74,12 @@ CUDAPORT_VECTOR(float, float, 8, 16)
 #define float2 cuda_float2
 #define float3 cuda_float3
 #define float4 cuda_float4
+
+struct cudaport_context {  // What a kernel knows; functions get it if they need it.
+    uint3 block, grid, thread_, threads;
+    constant ulong* variables;  // Addresses of the __device__ and __constant__ variables.
+    threadgroup char* shared;   // Dynamically sized __shared__ memory.
+};
 
 #define __syncthreads() \
     metal::threadgroup_barrier(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup)
