@@ -18,6 +18,8 @@ __global__ void every(const T* in, const float* floats, T* out, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) calculate<T, T2>(in[i], in[(i * 7 + 13) % count], in[(i * 31 + 5) % count], floats[i], out + i * RESULTS);
 }
+// Apple's GPUs use 0 for numbers this small, for float and bfloat16 alike.
+bool tiny(float x) { return x != 0 && fabsf(x) < 0x1p-126f; }
 template <typename T, typename T2> int check(const char* name) {
     const int count = 65536;
     std::vector<T> in(count), got(count * RESULTS);
@@ -37,7 +39,9 @@ template <typename T, typename T2> int check(const char* name) {
     for (int i = 0; i < count; i++) {
         T want[RESULTS];
         calculate<T, T2>(in[i], in[(i * 7 + 13) % count], in[(i * 31 + 5) % count], floats[i], want);
+        if (tiny(in[i]) || tiny(in[(i * 7 + 13) % count]) || tiny(in[(i * 31 + 5) % count]) || tiny(floats[i])) continue;
         for (int r = 0; r < RESULTS; r++) {
+            if (tiny(want[r])) continue;
             const T have = got[i * RESULTS + r];
             if (memcmp(&have, &want[r], 2) && !(float(have) != float(have) && float(want[r]) != float(want[r])) && ++wrong <= 5)
                 printf("%s %d, result %d: %g on the GPU, %g on the CPU\n", name, i, r, float(have), float(want[r]));

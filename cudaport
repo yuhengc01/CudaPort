@@ -66,7 +66,8 @@ STD_NAMES = {"size_t", "ptrdiff_t", "min", "max", "abs", "isnan", "isinf", "isfi
         "fmin fmod frexp hypot ldexp log log10 log1p log2 lrint lround modf nearbyint pow rint round sin sinh sqrt tan tanh "
         "trunc").split()}
 THREAD_WORDS = {"blockIdx", "blockDim", "threadIdx", "gridDim"}
-WARP_FUNCTIONS = {f"__shfl_{how}" for how in ("sync", "xor_sync", "up_sync", "down_sync", "xor", "up", "down")} | {"__shfl"}
+WARP_FUNCTIONS = {f"__shfl_{how}" for how in ("sync", "xor_sync", "up_sync", "down_sync", "xor", "up", "down")} | {
+    "__shfl", "this_thread_block", "coalesced_threads"}
 # Words of device code that Metal writes differently.
 METAL_WORDS = {"__shared__": "threadgroup", "__global__": "", "__device__": "", "__host__": "", "__restrict__": "",
                "__restrict": "", "__forceinline__": "inline", "__inline__": "inline", "__noinline__": "",
@@ -805,7 +806,7 @@ class Context:
                                                      "constant" if "__constant__" in item.front else "device")
             elif item.kind == "shared variable":
                 self.shared[item.name] = item
-        special = THREAD_WORDS | WARP_FUNCTIONS | {"extern"} | set(self.variables) | set(self.shared)
+        special = THREAD_WORDS | WARP_FUNCTIONS | {"extern", "__shared__"} | set(self.variables) | set(self.shared)
         users = [(items[i], words_in(items[i].tokens) - {"extern" if items[i].solid[0].text == "extern" else ""})
                  for i in needed if items[i].kind in ("function", "directive")]
         found = True
@@ -814,6 +815,42 @@ class Context:
             special |= found
             self.functions |= {item.name for item, _ in users if item.kind == "function" and item.name in found}
         self.functions |= WARP_FUNCTIONS
+        self.uses = {}
+        for item, words in users:
+            self.uses[item.name] = self.uses.get(item.name, set()) | words
+        self.pools = []  # (who needs it, its size) for each __shared__ variable that functions use.
+        self.pool_of = {}  # The number of the first one that a declaration makes; or a variable's own.
+        for item, _ in users:
+            for i, t in enumerate(item.tokens):
+                if t.text == "__shared__" and "extern" not in [x.text for x in solid(item.tokens[max(0, i - 4):i])]:
+                    self.pool_of[id(t)] = len(self.pools)
+                    self.pools += [(item.name, self.size_for_any_type(item, *v)) for v in shared_variables(item.tokens, i)[0]]
+        for name, item in self.shared.items():
+            if "extern" not in item.front and any(name in words for _, words in users):
+                self.pool_of[name] = len(self.pools)
+                self.pools.append((name, f"sizeof(cudaport_type_{name})"))
+
+    def size_for_any_type(self, item, base, name, sizes):
+        """How much memory a function's variable needs at most, because the kernel cannot know a template's types."""
+        template = solid(item.about.template)
+        of_types = {t.text for last, t in zip(template, template[1:]) if last.text in ("typename", "class")}
+        if (item.types - of_types - BUILTIN_TYPES) & {metal_name(t.text) for t in sizes + base}:
+            raise Refused(name, f"the size of the __shared__ variable {name.text} depends on a template's number, which is "
+                                "only supported in kernels yet")
+        kind = "cudaport::metal_uint4" if of_types & {t.text for t in base} else to_metal(spaced(base), self.types).strip()
+        return f"sizeof({kind}{to_metal(spaced(sizes), self.types)})"
+
+    def make_pools(self, tokens):
+        """In a kernel: the __shared__ variables of all functions that it calls."""
+        reached, pending = set(), words_in(tokens)
+        while pending:
+            word = pending.pop()
+            if word not in reached:
+                reached.add(word)
+                pending |= self.uses.get(word, set())
+        return " ".join(f"threadgroup cudaport::metal_uint4 cudaport_pool_{i}[({size} + 15) / 16]; "
+                        f"cudaport_here.pools[{i}] = cudaport_pool_{i};"
+                        for i, (name, size) in enumerate(self.pools) if name in reached)
 
     def pass_on(self, tokens):
         """Hand the context to the functions that need it, and set up dynamically sized __shared__ arrays."""
@@ -825,6 +862,19 @@ class Context:
                 end = next(j for j in range(after, len(tokens)) if tokens[j].text == ";")
                 out.append(t._replace(kind="raw", text=dynamic_shared(tokens[after + 1:end], self.types)))
                 i = end + 1
+                continue
+            if t.text in ("static", "volatile") and after < len(tokens) and id(tokens[after]) in self.pool_of:
+                i = after
+                continue
+            if id(t) in self.pool_of:
+                variables, i = shared_variables(tokens, i)
+                for number, (base, name, sizes) in enumerate(variables, self.pool_of[id(t)]):
+                    kind = f"cudaport_type_{name.text}"
+                    out.append(t._replace(kind="raw", text=(
+                        f"typedef {to_metal(spaced(base), self.types)} {kind}{to_metal(spaced(sizes), self.types)}; "
+                        f"static_assert(sizeof({to_metal(spaced(base), self.types)}) <= 16 || "
+                        f"sizeof({kind}) <= {self.pools[number][1]}, \"{name.text} is too large\"); "
+                        f"threadgroup {kind}& {metal_name(name.text)} = *(threadgroup {kind}*)cudaport_here.pools[{number}];")))
                 continue
             out.append(t)
             i += 1
@@ -847,7 +897,7 @@ class Context:
             directive = re.sub(rf"\b{name}\s*\((\s*\))?", lambda m: f"{name}(cudaport_here" + (")" if m[1] else ", "), directive)
         return directive
 
-    def declare(self, tokens, in_kernel=False):
+    def declare(self, tokens):
         """Give the thread numbers, variables and __shared__ arrays that this code uses their CUDA names."""
         words = words_in(tokens)
         out = ["CUDAPORT_THREAD_WORDS"]
@@ -860,12 +910,25 @@ class Context:
                 start = next(i for i, t in enumerate(item.tokens) if t.text == "__shared__")
                 if "extern" in item.front:
                     out.append(dynamic_shared(item.tokens[start + 1:-1], self.types))
-                elif in_kernel:
-                    out.append("threadgroup " + to_metal(item.tokens[start + 1:], self.types))
+                elif name in self.pool_of:
+                    kind = f"cudaport_type_{name}"
+                    out.append(f"threadgroup {kind}& {metal_name(name)} = *(threadgroup {kind}*)cudaport_here.pools[{self.pool_of[name]}];")
                 else:
-                    raise Refused(item.solid[0], f"{name} is used outside a kernel, which is not supported yet for "
-                                                 "__shared__ variables of a fixed size; pass a pointer to it")
+                    out.append("threadgroup " + to_metal(item.tokens[start + 1:], self.types))
         return " ".join(out)
+
+
+def shared_variables(tokens, at):
+    """For '__shared__ int a[3], b;': the type, name and size of each, and where the declaration ends."""
+    end = next(j for j in range(at, len(tokens)) if tokens[j].text == ";")
+    first, *others = [solid(g) for g in split_commas(tokens[at + 1:end])]
+    if first[0].text in ATTRIBUTES:
+        first = first[closing(first, 1) + 1:]
+    def split(words):
+        name = next((i for i, t in enumerate(words) if t.text == "["), len(words)) - 1
+        return words[:name], words[name], words[name + 1:]
+    base = [t for t in split(first)[0] if t.text not in ("volatile", "static")]
+    return [(base, *split(first)[1:])] + [(base + split(o)[0], *split(o)[1:]) for o in others], end + 1
 
 
 def dynamic_shared(tokens, types):
@@ -895,7 +958,10 @@ def metal_item(item, types, context):
         front = [t._replace(text=f"cudaport_type_{item.name}") if t.text == item.name else t for t in front]
         return f"typedef {to_metal(spaced(front), types)};".replace("[]", "[1]")
     if item.kind == "shared variable":
-        return ""  # Each kernel that uses it declares it.
+        if item.name not in context.pool_of:
+            return ""  # Each kernel that uses it declares it.
+        (base, name, sizes), *_ = shared_variables(item.tokens, next(i for i, t in enumerate(item.tokens) if t.text == "__shared__"))[0]
+        return f"typedef {to_metal(spaced(base), types)} cudaport_type_{name.text}{to_metal(spaced(sizes), types)};"
     for i, t in enumerate(item.solid[:-1]):
         if t.text in context.functions and item.solid[i + 1].text == "(" and item.solid[i - 1].text not in (".", "->"):
             raise Refused(t, f"{t.text}() needs to know its thread, so structs cannot call it yet")
@@ -929,7 +995,7 @@ def metal_kernel(kernel, unique, types, context):
         label = f'[[host_name("{unique}")]] '
     return (f"\n{template}struct {unique}_args {{ {fields} char cudaport_end; }};\n"
             f"{template}{label}kernel void {name}(constant {unique}_args{given}& cudaport_args [[buffer(0)]], "
-            f"CUDAPORT_POSITION) {{\nCUDAPORT_HERE {context.declare(body, True)} {{ {copies}{line_of(body[0])}"
+            f"CUDAPORT_POSITION) {{\nCUDAPORT_HERE {context.make_pools(body)} {context.declare(body)} {{ {copies}{line_of(body[0])}"
             f"{to_metal(settle_references(context.pass_on(body), types), types, True)} }}\n}}\n")
 
 
@@ -1199,7 +1265,9 @@ def translate(path, folders, defines):
     own_types = {name for item in items for name in item.type_names}
     defined = {name for item in items if item.kind == "directive" for name in item.names} | {d.split("=")[0] for d in defines}
     items = [settle_conditions(without_struct(item, own_types), defined) for item in items]
-    halves = any(item.kind == "directive" and re.match(r'#\s*include\s*[<"]cuda_[bf][fp]16\.h', item.directive) for item in items)
+    included = [found[1] for item in items if item.kind == "directive"
+                for found in [re.match(r'#\s*include\s*[<"]([^>"]+)', item.directive)] if found]
+    halves = bool({"cuda_fp16.h", "cuda_bf16.h"} & set(included))
     kernels, spaces = {}, []
     for i, item in enumerate(items):
         if item.kind == "close" and spaces:
@@ -1252,6 +1320,9 @@ def translate(path, folders, defines):
               f"{advice} where single precision is enough", file=sys.stderr)
     metal += [f"#define {metal_name(d).replace('=', ' ', 1) if '=' in d else d + ' 1'}\n" for d in defines]
     metal += [(RUNTIME / name).read_text() for name in ("half_functions.h", "half.metal") if halves]
+    metal += [(RUNTIME / "cooperative_groups.metal").read_text()] if "cooperative_groups.h" in included else []
+    if context.pools:
+        metal.insert(0, f"#define CUDAPORT_POOLS {len(context.pools)}\n")
     own_spaces = {t.text for item in items if item.kind == "open" for t in item.solid[1:] if t.kind == "word"}
     host, tags, position, spaces, namespaces = [], [], None, [], []
     for i, item in enumerate(items):
@@ -1300,7 +1371,9 @@ def translate(path, folders, defines):
                          f"::cudaport::launch(cudaport_module, {name}, &cudaport_args, "
                          "sizeof cudaport_args); }")
         else:
-            if item.front[:2] == ["using", "namespace"] and item.solid[2].text in own_spaces:
+            words = [t.text for t in item.solid]
+            if words[:2] == ["using", "namespace"] and words[2] in own_spaces | {"cooperative_groups"} or (
+                    words[:1] == ["namespace"] and words[2:3] == ["="] and words[3] in own_spaces | {"cooperative_groups"}):
                 metal.append(f"\n{text(spaced(item.solid))}\n")
             if i in needed:
                 code = line_of(item.tokens[0]) + metal_item(item, types, context)

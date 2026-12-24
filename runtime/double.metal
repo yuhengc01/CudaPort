@@ -309,8 +309,6 @@ inline bool isinf(double_cuda x) { return (x.bits & ~cudaport::f64_sign) == cuda
 inline int __double2hiint(double_cuda x) { return int(x.bits >> 32); }
 inline int __double2loint(double_cuda x) { return int(x.bits); }
 inline double_cuda __hiloint2double(int high, int low) { return CUDAPORT_F64((ulong(uint(high)) << 32) | uint(low)); }
-inline long __double_as_longlong(double_cuda x) { return long(x.bits); }
-inline double_cuda __longlong_as_double(long x) { return CUDAPORT_F64(ulong(x)); }
 inline bool isfinite(double_cuda x) { return (x.bits & ~cudaport::f64_sign) < cudaport::f64_infinity; }
 inline bool signbit(double_cuda x) { return x.bits >> 63; }
 namespace cudaport {

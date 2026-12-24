@@ -15,7 +15,7 @@
     constant ulong* cudaport_variables [[buffer(1)]], \
     threadgroup char* cudaport_shared [[threadgroup(0)]]
 #define CUDAPORT_HERE \
-    const cudaport_context cudaport_here = { \
+    cudaport_context cudaport_here = { \
         {cudaport_block.x, cudaport_block.y, cudaport_block.z}, {cudaport_grid.x, cudaport_grid.y, cudaport_grid.z}, \
         {cudaport_thread.x, cudaport_thread.y, cudaport_thread.z}, \
         {cudaport_threads.x, cudaport_threads.y, cudaport_threads.z}, cudaport_lane, cudaport_variables, cudaport_shared};
@@ -26,6 +26,7 @@
 namespace cudaport {
 typedef uint2 metal_uint2;
 typedef uint3 metal_uint3;
+typedef uint4 metal_uint4;
 
 // What a pointer points to, and a pointer that must point to a T, wherever it points.
 template <typename P> struct pointee;
@@ -161,6 +162,9 @@ struct cudaport_context {  // What a kernel knows; functions get it if they need
     uint lane;                  // Number in the warp. Metal's simdgroups have 32 threads too, in the same order.
     constant ulong* variables;  // Addresses of the __device__ and __constant__ variables.
     threadgroup char* shared;   // Dynamically sized __shared__ memory.
+#ifdef CUDAPORT_POOLS
+    threadgroup void* pools[CUDAPORT_POOLS];  // The __shared__ variables of functions, which only kernels can have in Metal.
+#endif
 };
 
 #define __syncthreads() \

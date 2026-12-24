@@ -15,8 +15,8 @@
     CUDAPORT_HALF_2(T, __hsub, a - b) CUDAPORT_HALF_PAIRS(T, T2, __hsub) \
     CUDAPORT_HALF_2(T, __hmul, a * b) CUDAPORT_HALF_PAIRS(T, T2, __hmul) \
     CUDAPORT_HALF_2(T, __hdiv, a / b) CUDAPORT_HALF_PAIRS(T, T2, __hdiv) \
-    CUDAPORT_HALF_2(T, __hmax, T(fmaxf(float(a), float(b)))) CUDAPORT_HALF_PAIRS(T, T2, __hmax) \
-    CUDAPORT_HALF_2(T, __hmin, T(fminf(float(a), float(b)))) CUDAPORT_HALF_PAIRS(T, T2, __hmin) \
+    CUDAPORT_HALF_2(T, __hmax, a != a ? b : b != b ? a : a > b ? a : b) CUDAPORT_HALF_PAIRS(T, T2, __hmax) \
+    CUDAPORT_HALF_2(T, __hmin, a != a ? b : b != b ? a : a < b ? a : b) CUDAPORT_HALF_PAIRS(T, T2, __hmin) \
     CUDAPORT_HALF_1(T, __hneg, -a) CUDAPORT_HALF_1(T2, __hneg2, (T2{-a.x, -a.y})) \
     CUDAPORT_HALF_1(T, __habs, T(fabsf(float(a)))) CUDAPORT_HALF_1(T2, __habs2, (T2{__habs(a.x), __habs(a.y)})) \
     inline T2 __hfma2(T2 a, T2 b, T2 c) { return T2{__hfma(a.x, b.x, c.x), __hfma(a.y, b.y, c.y)}; } \
