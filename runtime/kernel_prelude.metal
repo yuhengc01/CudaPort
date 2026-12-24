@@ -24,6 +24,7 @@
     const uint3 threadIdx = cudaport_here.thread_, blockDim = cudaport_here.threads;
 
 namespace cudaport {
+typedef uint2 metal_uint2;
 typedef uint3 metal_uint3;
 
 // What a pointer points to, and a pointer that must point to a T, wherever it points.
@@ -173,7 +174,6 @@ CUDAPORT_MATH2(pow)
 
 using metal::isfinite;
 using metal::signbit;
-#define M_PI_F 3.1415926535897932f
 inline float nearbyintf(float x) { return metal::rint(x); }
 inline int lrintf(float x) { return int(metal::rint(x)); }
 inline int lroundf(float x) { return int(metal::round(x)); }

@@ -721,8 +721,8 @@ inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
     double_cuda old = 0;
     bool done = false;
     while (!metal::simd_all(done)) {
-        if (!done && metal::all(metal::simd_broadcast_first(as_type<metal::uint2>(ulong(p))) == as_type<metal::uint2>(ulong(p)))) {
-            metal::uint2 now = {0, taken};  // Lower and upper half.
+        if (!done && metal::all(metal::simd_broadcast_first(as_type<cudaport::metal_uint2>(ulong(p))) == as_type<cudaport::metal_uint2>(ulong(p)))) {
+            cudaport::metal_uint2 now = {0, taken};  // Lower and upper half.
             if (metal::simd_is_first() && metal::atomic_load_explicit(half_of + 1, metal::memory_order_relaxed) != taken) {
                 now.y = metal::atomic_exchange_explicit(half_of + 1, taken, metal::memory_order_relaxed);
                 if (now.y != taken) {
@@ -736,7 +736,7 @@ inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
                 while (!metal::simd_all(done)) {
                     if (!done) {
                         const double_cuda before = CUDAPORT_F64(as_type<ulong>(now));
-                        now = metal::simd_broadcast_first(as_type<metal::uint2>((before + value).bits));
+                        now = metal::simd_broadcast_first(as_type<cudaport::metal_uint2>((before + value).bits));
                         if (metal::simd_is_first()) {
                             old = before;
                             done = true;
