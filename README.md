@@ -98,3 +98,16 @@ tests/run.sh
 
 This builds and runs every example, checks the answers against the CPU, confirms
 that each kernel ran on the GPU, and checks that unsupported code is refused.
+
+The benchmark is much larger, and takes a long time:
+
+```bash
+benchmark/run.py random --count 100
+benchmark/run.py real
+```
+
+`random` makes new CUDA programs, runs the same functions on the GPU and on the CPU, and
+compares every result. `real` downloads the more than 500 CUDA programs of
+[HeCBench](https://github.com/ORNL/HeCBench) (650 MB on disk), builds and runs each one, and counts
+how many give the right answers. Other people wrote those programs, so they run in a sandbox
+without network access. Each one is stopped when it uses more than 1 GB of memory.

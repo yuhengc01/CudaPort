@@ -1,0 +1,56 @@
+name: Benchmark
+on:
+  push:
+    branches: [test]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  random:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare the GPU with the CPU in random programs
+        run: benchmark/run.py random --count 200 --jobs 3 --memory 3000
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: random
+          path: |
+            benchmark/results/*.json
+            benchmark/results/random/*.cu
+  real:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and run real programs
+        run: benchmark/run.py real --part ${{ matrix.part }}/4 --jobs 3 --memory 3000 --seconds 20
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: real-${{ matrix.part }}
+          path: benchmark/results/*.json
+  report:
+    needs: real
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: real-*
+          path: parts
+      - name: Put the parts together
+        run: python3 benchmark/run.py report parts/*/*.json
