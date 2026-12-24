@@ -76,3 +76,62 @@ jobs:
             grep -o 'together ran.*' trace.txt | grep -o '[0-9.]* us' >> times.txt
           done
           echo "RESULT ${{ matrix.mac }}: $frozen of $runs failed in $(($(date +%s) - start)) s; middle time $(sort -n times.txt | sed -n $((runs / 2))p), longest $(sort -n times.txt | tail -1)"
+  stuck:  # Temporary: which operation is it that waits forever?
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: d0e18b669ba7122a566ef75452d136c1c6ea95a1
+      - name: Count
+        run: |
+          set +e
+          cat > patch.py <<'E'
+          def change(p, pairs):
+              s = open(p).read()
+              for a, b in pairs:
+                  assert s.count(a) == 1, (p, s.count(a), a)
+                  s = s.replace(a, b)
+              open(p, "w").write(s)
+          change("runtime/double.metal", [
+              ("    double_cuda old = 0;\n    bool done = false;\n", "    double_cuda old = 0;\n    bool done = false;\n    uint spins = 0, inner = 0;\n"),
+              ("                while (!metal::simd_all(done)) {\n                    if (!done) {\n", "                while (!metal::simd_all(done)) {\n                    if (++inner > 10000u) { atomicAdd((device uint*)p + 64, 1u); break; }\n                    if (!done) {\n"),
+              ("                cudaport::pause(turns);\n", "                cudaport::pause(turns);\n                if (++spins == 300000u) { atomicAdd((device uint*)p + 32, 1u); metal::atomic_exchange_explicit(half_of + 1, 0x7ff80001u, metal::memory_order_relaxed); break; }\n")])
+          change("runtime/kernel_prelude.metal", [
+              ("turns = 8; \\\n        bool done", "turns = 8, spins = 0; \\\n        bool done"),
+              ("                if (!done) cudaport::pause(turns); \\\n", "                if (!done) { cudaport::pause(turns); if (++spins == 300000u) { atomicAdd((memory uint*)p + 32, 1u); break; } } \\\n")])
+          E
+          python3 patch.py || exit 1
+          cat > stuck.cu <<'E'
+          #include <cuda_runtime.h>
+          #include <cstdio>
+          struct Numbers { double sum[8]; unsigned long long total; float most; unsigned int around; unsigned int rest[108]; };
+          __global__ void together(Numbers* n, int count) {
+              const int i = blockIdx.x * blockDim.x + threadIdx.x;
+              if (i >= count) return;
+              atomicAdd(&n->sum[0], 0.25 * i);
+              atomicAdd(&n->sum[1 + i % 7], 1.0);
+              atomicAdd(&n->total, 3000000000ull + i);
+              atomicMax(&n->most, float(i * 7919 % count));
+              atomicInc(&n->around, 9);
+          }
+          int main() {
+              const int count = 100000;
+              static_assert(sizeof(Numbers) == 512, "");
+              Numbers n, *gpu;
+              cudaMalloc(&gpu, sizeof n);
+              cudaMemset(gpu, 0, sizeof n);
+              together<<<(count + 255) / 256, 256>>>(gpu, count);
+              const cudaError_t error = cudaMemcpy(&n, gpu, sizeof n, cudaMemcpyDeviceToHost);
+              const unsigned int* all = (const unsigned int*)&n;
+              int stuck = 0;
+              for (int i = 32; i < 128; i++) if (all[i]) stuck += std::printf("number %d: %u threads %s; ", i % 32, all[i], i < 64 ? "waited too long" : "never got their turn");
+              if (stuck || error) std::printf("%s; sum %g total %llu most %g around %u\n", cudaGetErrorString(error), n.sum[0], n.total, n.most, n.around);
+              return stuck || error;
+          }
+          E
+          ./cudaport stuck.cu -o stuck || exit 1
+          failed=0; start=$(date +%s)
+          for i in $(seq 1 500); do CUDAPORT_TRACE=1 perl -e 'alarm 30; exec @ARGV' ./stuck 2> trace.txt || { failed=$((failed + 1)); cut -c1-300 trace.txt; }; done
+          echo "RESULT stuck: $failed of 500 in $(($(date +%s) - start)) s"

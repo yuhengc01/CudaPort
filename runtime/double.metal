@@ -768,11 +768,12 @@ CUDAPORT_SINCOS(thread)
 CUDAPORT_SINCOS(threadgroup)
 #undef CUDAPORT_SINCOS
 
-// Metal has no 64-bit atomics for this. While a warp adds, the upper half of the number is a NaN that no
-// calculation gives, and other warps wait. The threads of a warp that add to the same number do it together, one
-// after another, with a single change to the memory: if thousands of threads waited for each other, the GPU would
-// take so long that macOS stops it. Every access is an exchange or the like, because a plain atomic load may
-// see an old copy in the GPU core's cache again and again, and then never notices that it is its turn.
+// Metal has no 64-bit atomics for this. While a thread adds, the upper half of the number is a NaN that no
+// calculation gives, and others wait. The threads of a warp that add to the same number first add up their own
+// values, and then one of them makes a single, short change to the memory: if thousands of threads waited for each
+// other, the GPU could freeze. So the last digits can depend on which threads run together, as they do in CUDA.
+// Every access is an exchange or the like, because a plain atomic load may see an old copy in the GPU core's cache
+// again and again, and then never notices that it is its turn.
 inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
     device metal::atomic_uint* const half_of = (device metal::atomic_uint*)p;
     const uint taken = 0x7ff8c0dau;
@@ -781,35 +782,35 @@ inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
     uint turns = 8;
     while (!metal::simd_all(done)) {
         if (!done && cudaport::with_first(ulong(p))) {
-            cudaport::metal_uint2 now = {0, taken};  // Lower and upper half.
-            if (metal::simd_is_first()) {
-                now.y = metal::atomic_exchange_explicit(half_of + 1, taken, metal::memory_order_relaxed);
-                if (now.y != taken) {
-                    __threadfence();
-                    now.x = metal::atomic_fetch_or_explicit(half_of, 0u, metal::memory_order_relaxed);
+            volatile uint one = 1;  // Volatile for the same reason as in with_first.
+            const uint here = one, turn = metal::simd_prefix_exclusive_sum(here), count = metal::simd_sum(here);
+            cudaport::metal_uint2 sum = {0, 0x80000000u};  // -0, which changes nothing. Lower and upper half.
+            for (uint i = 0; i < count; ++i) {
+                if (turn == i) {
+                    old = CUDAPORT_F64(as_type<ulong>(sum));
+                    sum = as_type<cudaport::metal_uint2>((old + value).bits);
                 }
+                sum = metal::simd_or(turn == i ? sum : cudaport::metal_uint2(0));
             }
-            now = metal::simd_broadcast_first(now);
-            if (now.y != taken) {
-                const bool last = metal::simd_prefix_exclusive_sum(1u) + 1 == metal::simd_sum(1u);
-                while (!metal::simd_all(done)) {
-                    if (!done) {
-                        const double_cuda before = CUDAPORT_F64(as_type<ulong>(now));
-                        now = metal::simd_broadcast_first(as_type<cudaport::metal_uint2>((before + value).bits));
-                        if (metal::simd_is_first()) {
-                            old = before;
-                            done = true;
-                        }
+            cudaport::metal_uint2 before = {0, taken};
+            while (before.y == taken) {
+                if (turn == 0) {
+                    before.y = metal::atomic_exchange_explicit(half_of + 1, taken, metal::memory_order_relaxed);
+                    if (before.y != taken) {
+                        __threadfence();
+                        before.x = metal::atomic_fetch_or_explicit(half_of, 0u, metal::memory_order_relaxed);
+                        const cudaport::metal_uint2 after = as_type<cudaport::metal_uint2>(
+                            (CUDAPORT_F64(as_type<ulong>(before)) + CUDAPORT_F64(as_type<ulong>(sum))).bits);
+                        metal::atomic_exchange_explicit(half_of, after.x, metal::memory_order_relaxed);
+                        __threadfence();
+                        metal::atomic_exchange_explicit(half_of + 1, after.y, metal::memory_order_relaxed);
                     }
                 }
-                if (last) {
-                    metal::atomic_exchange_explicit(half_of, now.x, metal::memory_order_relaxed);
-                    __threadfence();
-                    metal::atomic_exchange_explicit(half_of + 1, now.y, metal::memory_order_relaxed);
-                }
-            } else {
-                cudaport::pause(turns);
+                before = metal::simd_or(turn == 0 ? before : cudaport::metal_uint2(0));
+                if (before.y == taken) cudaport::pause(turns);
             }
+            old = CUDAPORT_F64(as_type<ulong>(before)) + old;
+            done = true;
         }
     }
     return old;
