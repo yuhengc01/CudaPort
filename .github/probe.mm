@@ -3,6 +3,7 @@
 #include <mach/mach_vm.h>
 #include <sys/mman.h>
 #include <cstdio>
+#include <initializer_list>
 static void region(const char* name, mach_vm_address_t at) {
     mach_vm_address_t a = at; mach_vm_size_t size = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o;
     kern_return_t r = mach_vm_region(mach_task_self(), &a, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &n, &o);
