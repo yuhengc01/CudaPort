@@ -42,9 +42,16 @@ struct State {
     // barriers inside a command buffer and an event between them keep everything in order.
     id<MTLCommandBuffer> open;
     id<MTLComputeCommandEncoder> encoder;
-    int open_steps = 0;
-    bool slow = false;  // Whether kernels take long. macOS stops a command buffer after some seconds, so then each gets its own.
-    std::vector<id<MTLCommandBuffer>> submitted;
+    std::vector<std::pair<const void*, uint64_t>> open_kernels;  // Their pipelines and numbers of threads.
+    struct Submitted {
+        id<MTLCommandBuffer> commands;
+        std::vector<std::pair<const void*, uint64_t>> kernels;
+    };
+    std::vector<Submitted> submitted;
+    // With how many threads a kernel is known to be quick. macOS stops a command buffer after some seconds, so all
+    // other launches get their own.
+    // shortcut: ignores that arguments can make a kernel slower; split bundles by time when somebody runs into it.
+    std::map<const void*, uint64_t> quick;
     id<MTLSharedEvent> order = [device newSharedEvent];
     uint64_t submissions = 0;
 
@@ -73,9 +80,13 @@ cudaError_t report(cudaError_t error) {
     return error;
 }
 
-bool completed(id<MTLCommandBuffer> commands) {
-    if (commands.status != MTLCommandBufferStatusCompleted) return false;
-    state().slow = commands.GPUEndTime - commands.GPUStartTime > 0.05;
+bool completed(const State::Submitted& work) {
+    if (work.commands.status != MTLCommandBufferStatusCompleted) return false;
+    const bool quick = work.commands.GPUEndTime - work.commands.GPUStartTime < 0.05;
+    for (const auto& [kernel, threads] : work.kernels) {
+        uint64_t& most = state().quick[kernel];
+        most = quick ? std::max(most, threads) : std::min(most, (threads - 1) / 2);  // Twice as many also count as quick.
+    }
     return true;
 }
 
@@ -85,10 +96,10 @@ void submit() {
     [s.encoder endEncoding];
     [s.open encodeSignalEvent:s.order value:++s.submissions];
     [s.open commit];
-    s.submitted.push_back(s.open);
+    s.submitted.push_back({s.open, std::move(s.open_kernels)});
     s.open = nil;
     s.encoder = nil;
-    s.open_steps = 0;
+    s.open_kernels.clear();
 }
 
 // Waits until the GPU has done everything so far.
@@ -97,11 +108,12 @@ cudaError_t finish() {
         State& s = state();
         submit();
         cudaError_t error = cudaSuccess;
-        for (id<MTLCommandBuffer> commands : s.submitted) {
-            [commands waitUntilCompleted];
-            if (completed(commands)) continue;
-            std::fprintf(stderr, "cudaport: %s\n", commands.error.localizedDescription.UTF8String);
+        for (const State::Submitted& work : s.submitted) {
+            [work.commands waitUntilCompleted];
+            if (completed(work)) continue;
+            std::fprintf(stderr, "cudaport: %s\n", work.commands.error.localizedDescription.UTF8String);
             error = cudaErrorLaunchFailure;
+            for (const auto& [kernel, threads] : work.kernels) s.quick[kernel] = 0;
             s.order.signaledValue = s.submissions;  // Whatever still waits for the failed work must not wait forever.
         }
         s.submitted.clear();
@@ -238,16 +250,21 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
         }
 
         while (!s.submitted.empty() && completed(s.submitted.front())) s.submitted.erase(s.submitted.begin());
-        if (!s.open) {
-            s.open = [s.queue commandBuffer];
-            if (s.submissions) [s.open encodeWaitForEvent:s.order value:s.submissions];
-            s.encoder = [s.open computeCommandEncoder];
-        }
-        if (!s.resident)
-            for (const auto& [address, buffer] : s.buffers)
-                [s.encoder useResource:buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         for (size_t i = 0; i < count; ++i) {
             const dim3 g = steps[i].grid, b = steps[i].block;
+            const void* const kernel = (__bridge const void*)pipelines[i];
+            const uint64_t threads = uint64_t(g.x) * g.y * g.z * (b.x ? uint64_t(b.x) * b.y * b.z : 1);
+            const auto known = s.quick.find(kernel);
+            const bool quick = known != s.quick.end() && threads <= known->second * 2;
+            if (!quick) submit();
+            if (!s.open) {
+                s.open = [s.queue commandBuffer];
+                if (s.submissions) [s.open encodeWaitForEvent:s.order value:s.submissions];
+                s.encoder = [s.open computeCommandEncoder];
+            }
+            if (!s.resident && (i == 0 || s.open_kernels.empty()))
+                for (const auto& [address, buffer] : s.buffers)
+                    [s.encoder useResource:buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             [s.encoder setComputePipelineState:pipelines[i]];
             [s.encoder setBytes:steps[i].arguments length:steps[i].size atIndex:0];
             if (!variables.empty()) [s.encoder setBytes:variables.data() length:variables.size() * 8 atIndex:1];
@@ -260,17 +277,21 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
                 [s.encoder dispatchThreads:MTLSizeMake(g.x, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
             }
             [s.encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];  // The next step sees what this one wrote.
+            s.open_kernels.push_back({kernel, threads});
+            if (!quick || s.open_kernels.size() >= 16) submit();
         }
-        // Start now if the GPU has nothing to do; otherwise collect more, which is faster.
-        if ((s.open_steps += count) >= 16 || s.submitted.empty() || s.slow) submit();
+        if (s.submitted.empty()) submit();  // The GPU has nothing to do, so start now; otherwise collect more, which is faster.
         if (!s.trace) return cudaSuccess;
 
-        const id<MTLCommandBuffer> commands = s.submitted.back();
+        submit();
+        const std::vector<State::Submitted> traced = s.submitted;
         if (const cudaError_t error = finish()) return error;
+        double seconds = 0;
+        for (const State::Submitted& work : traced) seconds += work.commands.GPUEndTime - work.commands.GPUStartTime;
         std::string names;
         for (size_t i = 0; i < count; ++i) names += (i ? ", " : "") + std::string(steps[i].kernel);
         std::fprintf(stderr, "cudaport: %s ran on %s in %.1f us\n", names.c_str(), s.device.name.UTF8String,
-                     (commands.GPUEndTime - commands.GPUStartTime) * 1e6);
+                     seconds * 1e6);
         return cudaSuccess;
     }
 }

@@ -10,6 +10,13 @@ __global__ void step(int* to, const int* from, int count, int add) {
     if (i < count) to[i] = value + add;
 }
 
+// Some tenths of a second. macOS stops work that takes several seconds, so many of these must not become one piece of work.
+__global__ void heavy(unsigned int* sums, int turns) {
+    unsigned int value = threadIdx.x;
+    for (int i = 0; i < turns; i++) value = value * 1664525 + 1013904223;
+    atomicAdd(&sums[threadIdx.x], value);
+}
+
 int main() {
     const int count = 100000, steps = 300, blocks = (count + 255) / 256;
     static int cpu[2][count], result[count];
@@ -44,6 +51,17 @@ int main() {
     cudaMemcpy(result, a, count * sizeof(int), cudaMemcpyDeviceToHost);
     int wrong = sums != expected_sums;
     for (int i = 0; i < count; i++) wrong += result[i] != cpu[steps % 2][i];
+    unsigned int *sums_of_all, found[256];
+    const int launches = 40, turns = 50000, many = 4096;
+    cudaMalloc(&sums_of_all, sizeof found);
+    cudaMemset(sums_of_all, 0, sizeof found);
+    for (int i = 0; i < launches; i++) heavy<<<many, 256>>>(sums_of_all, turns);
+    cudaMemcpy(found, sums_of_all, sizeof found, cudaMemcpyDeviceToHost);
+    for (unsigned int i = 0; i < 256; i++) {
+        unsigned int value = i;
+        for (int j = 0; j < turns; j++) value = value * 1664525 + 1013904223;
+        wrong += found[i] != value * launches * many;
+    }
     const cudaError_t error = waited ? waited : cudaGetLastError();
     std::printf("queue: %d dependent steps, %d wrong, %s\n", steps, wrong, cudaGetErrorString(error));
     return wrong || error;
