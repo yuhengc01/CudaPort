@@ -1,6 +1,9 @@
 // CUDA's double for GPUs without 64-bit floating point: IEEE numbers calculated with whole numbers.
 // + - * / sqrt, comparisons and conversions give exactly the results of real hardware. The other
 // functions use 64-bit fixed-point numbers inside, and are at most 4 units in the last place away.
+// These stay functions of their own: pasted in everywhere, they make kernels too large for Metal's compiler.
+#define CUDAPORT_CALL __attribute__((noinline))
+#define CUDAPORT_CALL_BASIC inline
 struct double_cuda;
 namespace cudaport {
 constant ulong f64_infinity = 0x7ff0000000000000ul, f64_nan = 0x7ff8000000000000ul, f64_sign = 0x8000000000000000ul;
@@ -11,7 +14,7 @@ inline ulong shift_right(ulong f, int by) {  // Lost bits stay visible in the la
 }
 
 // The double nearest to f * 2^(e - 1085). Ties go to the even one.
-inline ulong round_f64(ulong sign, int e, ulong f) {
+CUDAPORT_CALL_BASIC ulong round_f64(ulong sign, int e, ulong f) {
     if (f == 0) return sign;
     const int lead = metal::clz(f);
     if (lead == 0) {
@@ -44,7 +47,7 @@ inline parts take_apart(ulong x) {
     return {f << (lead - 1), 12 - lead};
 }
 
-inline ulong add_f64(ulong a, ulong b) {
+CUDAPORT_CALL_BASIC ulong add_f64(ulong a, ulong b) {
     if ((a & ~f64_sign) < (b & ~f64_sign)) {
         const ulong t = a;
         a = b;
@@ -62,7 +65,7 @@ inline ulong add_f64(ulong a, ulong b) {
     return f == 0 ? (subtract ? 0 : sign) : round_f64(sign, ea, f);
 }
 
-inline ulong mul_f64(ulong a, ulong b) {
+CUDAPORT_CALL_BASIC ulong mul_f64(ulong a, ulong b) {
     const ulong sign = (a ^ b) & f64_sign, ma = a & ~f64_sign, mb = b & ~f64_sign;
     if (ma >= f64_infinity || mb >= f64_infinity)
         return ma > f64_infinity || mb > f64_infinity || ma == 0 || mb == 0 ? f64_nan : sign | f64_infinity;
@@ -82,7 +85,7 @@ inline ulong reciprocal(ulong b) {
     return r;
 }
 
-inline ulong div_f64(ulong a, ulong b) {
+CUDAPORT_CALL ulong div_f64(ulong a, ulong b) {
     const ulong sign = (a ^ b) & f64_sign, ma = a & ~f64_sign, mb = b & ~f64_sign;
     if (ma >= f64_infinity || mb >= f64_infinity) {
         if (ma > f64_infinity || mb > f64_infinity || ma == mb) return f64_nan;
@@ -105,7 +108,7 @@ inline ulong div_f64(ulong a, ulong b) {
     return round_f64(sign, x.e - y.e + 1023, (q << 6) | ulong(left != 0));
 }
 
-inline ulong sqrt_f64(ulong a) {
+CUDAPORT_CALL ulong sqrt_f64(ulong a) {
     if (a == f64_sign || a == 0 || a == f64_infinity) return a;
     if (a > f64_infinity) return f64_nan;
     const parts x = take_apart(a);
@@ -130,7 +133,7 @@ inline ulong sqrt_f64(ulong a) {
 }
 
 // a * b + c, rounded once.
-inline ulong fma_f64(ulong a, ulong b, ulong c) {
+CUDAPORT_CALL ulong fma_f64(ulong a, ulong b, ulong c) {
     const ulong ma = a & ~f64_sign, mb = b & ~f64_sign, mc = c & ~f64_sign;
     if (ma >= f64_infinity || mb >= f64_infinity || mc >= f64_infinity || ma == 0 || mb == 0) return add_f64(mul_f64(a, b), c);
     if (mc == 0 && mul_f64(a, b) << 1) return mul_f64(a, b);
@@ -183,7 +186,7 @@ inline ulong fma_f64(ulong a, ulong b, ulong c) {
 }
 
 // Conversions
-inline ulong from_ulong(ulong x, ulong sign) {
+CUDAPORT_CALL_BASIC ulong from_ulong(ulong x, ulong sign) {
     return round_f64(sign, 1085, x);
 }
 inline ulong from_float(float x) {
@@ -221,7 +224,7 @@ inline long to_long(ulong x, ulong most) {  // Too large numbers become the larg
     if ((x & ~f64_sign) > f64_infinity) return 0;
     return x >> 63 ? long(0 - whole_part(x, most + 1)) : long(whole_part(x, most));
 }
-inline ulong to_ulong(ulong x, ulong most) {
+CUDAPORT_CALL_BASIC ulong to_ulong(ulong x, ulong most) {
     return x >> 63 || x > f64_infinity ? 0 : whole_part(x, most);
 }
 }  // namespace cudaport
@@ -361,7 +364,7 @@ inline double_cuda rint(double_cuda x) {
     return fabs(x) >= big ? x : copysign(fabs(x) + big - big, x);
 }
 inline double_cuda nearbyint(double_cuda x) { return rint(x); }
-inline double_cuda fmod(double_cuda a, double_cuda b) {
+CUDAPORT_CALL double_cuda fmod(double_cuda a, double_cuda b) {
     if (isnan(a) || isnan(b) || isinf(a) || b == 0) return CUDAPORT_F64(cudaport::f64_nan);
     if (isinf(b) || fabs(a) < fabs(b)) return a;
     if (a == 0) return a;
@@ -391,7 +394,7 @@ inline double_cuda power_of_2(int whole, ulong fraction) {
     return CUDAPORT_F64(round_f64(0, whole + 1022, polynomial(exp_terms, 20, fraction, false)));
 }
 // 2^(f * factor * 2^(e - 1085)), where f * factor takes 128 bits and the factor has `below` bits after its point.
-inline double_cuda power_of_2_product(ulong f, int e, ulong high, ulong low, int below, bool negative) {
+CUDAPORT_CALL double_cuda power_of_2_product(ulong f, int e, ulong high, ulong low, int below, bool negative) {
     ulong a = metal::mulhi(f, high), b = f * high;
     const ulong c = metal::mulhi(f, low);
     b += c;
@@ -423,7 +426,7 @@ struct log_parts {  // log2(x) = whole + fraction * 2^(e - 1085), with the sign 
     int e;
 };
 constant ulong atanh_terms[] = {0x8000000000000000ul, 0x2aaaaaaaaaaaaaaaul, 0x1999999999999999ul, 0x1249249249249249ul, 0x0e38e38e38e38e38ul, 0x0ba2e8ba2e8ba2e8ul, 0x09d89d89d89d89d8ul, 0x0888888888888888ul, 0x0787878787878787ul, 0x06bca1af286bca1aul, 0x0618618618618618ul, 0x0590b21642c8590bul, 0x051eb851eb851eb8ul, 0x04bda12f684bda12ul};
-inline log_parts log2_parts(ulong x) {
+CUDAPORT_CALL log_parts log2_parts(ulong x) {
     parts p = take_apart(x);
     ulong m = p.f << 1;  // From 1 to 2, with 63 bits after the point.
     int whole = p.e - 1023;
@@ -487,7 +490,7 @@ inline double_cuda log(double_cuda x) { return cudaport::log_with(x, 0xb17217f7d
 inline double_cuda log10(double_cuda x) { return cudaport::log_with(x, 0x4d104d427de7fbccul, 64); }
 
 namespace cudaport {
-inline double_cuda exp_with(double_cuda x, ulong high, ulong low, int below) {
+CUDAPORT_CALL double_cuda exp_with(double_cuda x, ulong high, ulong low, int below) {
     if (isnan(x)) return x;
     if (isinf(x)) return signbit(x) ? CUDAPORT_F64(0) : x;
     if (x == 0) return CUDAPORT_F64(0x3ff0000000000000ul);
@@ -499,7 +502,7 @@ inline double_cuda exp(double_cuda x) { return cudaport::exp_with(x, 0xb8aa3b295
 inline double_cuda exp2(double_cuda x) { return cudaport::exp_with(x, 1ul << 63, 0, 63); }
 inline double_cuda exp10(double_cuda x) { return cudaport::exp_with(x, 0x6a4d3c25e68dc57ful, 0, 61); }
 
-inline double_cuda pow(double_cuda x, double_cuda y) {
+CUDAPORT_CALL double_cuda pow(double_cuda x, double_cuda y) {
     const double_cuda one = CUDAPORT_F64(0x3ff0000000000000ul);
     if (y == 0 || x == one) return one;
     if (isnan(x) || isnan(y)) return CUDAPORT_F64(cudaport::f64_nan);
@@ -558,7 +561,7 @@ constant ulong two_over_pi[] = {0, 0, 0xa2f9836e4e441529ul, 0xfc2757d1f534ddc0ul
 constant ulong sin_terms[] = {0x8000000000000000ul, 0x1555555555555555ul, 0x0111111111111111ul, 0x0006806806806806ul, 0x0000171de3a556c7ul, 0x00000035cc8acfeaul, 0x000000005849184eul, 0x00000000006b9fcful, 0x000000000000654bul, 0x000000000000004bul, 0x0000000000000000ul};
 constant ulong cos_terms[] = {0x8000000000000000ul, 0x4000000000000000ul, 0x0555555555555555ul, 0x002d82d82d82d82dul, 0x0000d00d00d00d00ul, 0x0000024fc9f6ef13ul, 0x000000047bb63bfeul, 0x00000000064e5d2aul, 0x000000000006b9fcul, 0x00000000000005a0ul, 0x0000000000000003ul, 0x0000000000000000ul};
 // sin(x), or cos(x) if quarter is 1: which quarter of the circle x is in decides about the series.
-inline double_cuda sine(double_cuda x, uint quarter) {
+CUDAPORT_CALL double_cuda sine(double_cuda x, uint quarter) {
     if (!isfinite(x)) return CUDAPORT_F64(f64_nan);
     if (x == 0) return quarter ? CUDAPORT_F64(0x3ff0000000000000ul) : x;
     const parts p = take_apart(x.bits);
@@ -624,7 +627,7 @@ inline double_cuda small_atan(double_cuda t) {  // |t| up to sqrt(2) - 1.
     return CUDAPORT_F64(round_f64(t.bits & f64_sign, p.e + 1, metal::mulhi(p.f, polynomial(atan_terms, 23, metal::mulhi(wide, wide), true))));
 }
 }  // namespace cudaport
-inline double_cuda atan(double_cuda x) {
+CUDAPORT_CALL double_cuda atan(double_cuda x) {
     if (isnan(x)) return x;
     const double_cuda half_pi = CUDAPORT_F64(0x3ff921fb54442d18ul), size = fabs(x);
     double_cuda r;
@@ -654,35 +657,35 @@ inline double_cuda expm1(double_cuda x) {  // exp(x) - 1 without losing the digi
     for (int n = 16; n > 1; --n) sum = 1 + sum * x / n;
     return sum * x;
 }
-inline double_cuda log1p(double_cuda x) {
+CUDAPORT_CALL double_cuda log1p(double_cuda x) {
     const double_cuda y = 1 + x;
     return y == 1 || isinf(y) ? x : log(y) * (x / (y - 1));
 }
-inline double_cuda sinh(double_cuda x) {
+CUDAPORT_CALL double_cuda sinh(double_cuda x) {
     const double_cuda t = expm1(fabs(x));
     return copysign(isinf(t) ? t : (t + t / (t + 1)) * 0.5f, x);
 }
-inline double_cuda cosh(double_cuda x) {
+CUDAPORT_CALL double_cuda cosh(double_cuda x) {
     const double_cuda t = exp(fabs(x));
     return (t + 1 / t) * 0.5f;
 }
-inline double_cuda tanh(double_cuda x) {
+CUDAPORT_CALL double_cuda tanh(double_cuda x) {
     if (fabs(x) > 20) return copysign(double_cuda(1), x);
     const double_cuda t = expm1(2 * fabs(x));
     return copysign(t / (t + 2), x);
 }
-inline double_cuda hypot(double_cuda x, double_cuda y) {
+CUDAPORT_CALL double_cuda hypot(double_cuda x, double_cuda y) {
     const double_cuda a = fmax(fabs(x), fabs(y)), b = fmin(fabs(x), fabs(y));
     return a == 0 || isinf(a) ? a : a * sqrt(1 + (b / a) * (b / a));
 }
 CUDAPORT_MATH64(hypot)
-inline double_cuda cbrt(double_cuda x) {
+CUDAPORT_CALL double_cuda cbrt(double_cuda x) {
     if (x == 0 || !isfinite(x)) return x;
     const double_cuda size = fabs(x), r = exp2(log2(size) / 3);
     return copysign(r - (r - size / (r * r)) / 3, x);
 }
 inline double_cuda erfc(double_cuda x);
-inline double_cuda erf(double_cuda x) {
+CUDAPORT_CALL double_cuda erf(double_cuda x) {
     if (fabs(x) > 2) return copysign(1 - erfc(fabs(x)), x);
     double_cuda sum = 0;  // As in erff.
     for (int n = 38; n > 0; --n) sum = (1 + sum) * 2 * x * x / (2 * n + 1);
