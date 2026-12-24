@@ -174,13 +174,25 @@ id<MTLLibrary> library(const cudaport::Module& module) {
     return compiled;
 }
 
-id<MTLComputePipelineState> pipeline(const cudaport::Module& module, const char* kernel) {
+id<MTLComputePipelineState> pipeline(const cudaport::Module& module, const char* kernel, uint64_t threads) {
     State& s = state();
     __strong id<MTLComputePipelineState>& made = s.pipelines[{&module, kernel}];
-    if (made || !library(module)) return made;
+    if ((made && threads <= made.maxTotalThreadsPerThreadgroup) || !library(module)) return made;
     NSError* error = nil;
-    made = [s.device newComputePipelineStateWithFunction:[library(module) newFunctionWithName:@(kernel)] error:&error];
-    if (!made) std::fprintf(stderr, "cudaport: %s: %s\n", kernel, error.localizedDescription.UTF8String);
+    MTLComputePipelineDescriptor* wanted = [MTLComputePipelineDescriptor new];
+    wanted.computeFunction = [library(module) newFunctionWithName:@(kernel)];
+    if (!made) {
+        made = [s.device newComputePipelineStateWithDescriptor:wanted options:0 reflection:nil error:&error];
+        if (!made) std::fprintf(stderr, "cudaport: %s: %s\n", kernel, error.localizedDescription.UTF8String);
+    }
+    // A complicated kernel may get too few threads for this block, unless we ask for them.
+    if (made && threads > made.maxTotalThreadsPerThreadgroup && threads <= s.device.maxThreadsPerThreadgroup.width) {
+        wanted.maxTotalThreadsPerThreadgroup = threads;
+        if (id larger = [s.device newComputePipelineStateWithDescriptor:wanted options:0 reflection:nil error:&error]) {
+            s.quick.erase((__bridge const void*)made);
+            made = larger;
+        }
+    }
     return made;
 }
 
@@ -239,10 +251,10 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
         std::vector<id<MTLComputePipelineState>> pipelines;
         for (const cudaport::Step* step = steps; step != steps + count; ++step) {
             if (step->size > 4096) return cudaErrorInvalidValue;  // The limit in CUDA and in setBytes.
-            pipelines.push_back(pipeline(module, step->kernel));
-            if (!pipelines.back()) return cudaErrorInvalidKernelImage;
             const dim3 g = step->grid, b = step->block;
             const uint64_t threads = uint64_t(b.x) * b.y * b.z;
+            pipelines.push_back(pipeline(module, step->kernel, threads));
+            if (!pipelines.back()) return cudaErrorInvalidKernelImage;
             if ((b.x && threads == 0) || threads > pipelines.back().maxTotalThreadsPerThreadgroup || !g.x || !g.y || !g.z)
                 return cudaErrorInvalidConfiguration;
             if (step->shared + pipelines.back().staticThreadgroupMemoryLength > s.device.maxThreadgroupMemoryLength)

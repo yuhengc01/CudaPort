@@ -37,7 +37,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and run real programs
-        run: benchmark/run.py real --part ${{ matrix.part }}/4 --jobs 3 --memory 3000 --seconds ${{ contains(github.event.head_commit.message, '[builds]') && '0' || '45' }}
+        run: benchmark/run.py real --part ${{ matrix.part }}/4 --jobs 3 --memory 4500 --seconds ${{ contains(github.event.head_commit.message, '[builds]') && '0' || '45' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
