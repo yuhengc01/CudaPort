@@ -490,7 +490,9 @@ CUDAPORT_ATOMIC(device, float, atomicExch, atomic_exchange_explicit)
 namespace cudaport {
 // Whether a thread has the same address as the first one of its warp that is here.
 inline bool with_first(ulong p) {
-    return metal::all(metal::simd_broadcast_first(as_type<metal_uint2>(p)) == as_type<metal_uint2>(p));
+    volatile ulong read = p;  // Or the compiler may ask outside of an if, and then threads that skip it answer too.
+    const metal_uint2 mine = as_type<metal_uint2>(ulong(read));
+    return metal::all(metal::simd_broadcast_first(mine) == mine);
 }
 inline void pause(thread uint& turns) {  // Longer and longer, so that whoever is busy with a number gets through.
     for (volatile uint left = turns; left > 0; left = left - 1) {}
@@ -506,19 +508,19 @@ inline void pause(thread uint& turns) {  // Longer and longer, so that whoever i
         bool done = seen == as_type<uint>(old); \
         while (!metal::simd_all(done)) { \
             if (!done && cudaport::with_first(ulong(p))) { \
+                volatile uint one = 1; /* Volatile for the same reason as in with_first. */ \
+                const uint here = one, turn = metal::simd_prefix_exclusive_sum(here), count = metal::simd_sum(here); \
                 const uint start = metal::simd_broadcast_first(seen); \
-                const bool last = metal::simd_prefix_exclusive_sum(1u) + 1 == metal::simd_sum(1u); \
                 uint now = start; \
-                bool ready = false; \
-                while (!metal::simd_all(ready)) { \
-                    if (!ready) { \
+                for (uint i = 0; i < count; ++i) { \
+                    if (turn == i) { \
                         old = as_type<type>(now); \
-                        now = metal::simd_broadcast_first(as_type<uint>(type(next))); \
-                        if (metal::simd_is_first()) ready = true; \
+                        now = as_type<uint>(type(next)); \
                     } \
+                    now = metal::simd_or(turn == i ? now : 0u); \
                 } \
-                if (last) seen = atomicCAS((memory uint*)p, start, now); \
-                seen = metal::simd_max(last ? seen : 0u); \
+                if (turn == 0) seen = atomicCAS((memory uint*)p, start, now); \
+                seen = metal::simd_or(turn == 0 ? seen : 0u); \
                 done = seen == start; \
                 if (!done) cudaport::pause(turns); \
             } \

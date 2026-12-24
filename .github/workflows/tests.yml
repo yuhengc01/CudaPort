@@ -54,20 +54,25 @@ jobs:
           path: benchmark/results/random*
   freeze:  # Temporary: how often do many threads that change one number freeze the GPU?
     strategy:
+      fail-fast: false
       matrix:
         mac: [macos-15, macos-26]
     runs-on: ${{ matrix.mac }}
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Count
         run: |
-          ./cudaport tests/warps.cu -o warps
-          frozen=0; start=$(date +%s)
-          for i in $(seq 1 400); do
-            CUDAPORT_TRACE=1 perl -e 'alarm 60; exec @ARGV' ./warps > out.txt 2> trace.txt || { frozen=$((frozen + 1)); cat out.txt; grep -v 'ran on' trace.txt; }
-            grep -o 'together ran.*' trace.txt | grep -o '[0-9.]* us' >> times.txt || true
+          set +e
+          ./cudaport tests/warps.cu -o warps || exit 1
+          frozen=0; runs=0; start=$(date +%s)
+          while [ $runs -lt 400 ] && [ $frozen -lt 20 ]; do
+            runs=$((runs + 1))
+            if ! CUDAPORT_TRACE=1 perl -e 'alarm 20; exec @ARGV' ./warps > out.txt 2> trace.txt; then
+              frozen=$((frozen + 1)); cat out.txt; cut -c1-300 trace.txt
+            fi
+            grep -o 'together ran.*' trace.txt | grep -o '[0-9.]* us' >> times.txt
           done
-          echo "RESULT ${{ matrix.mac }}: $frozen of 400 failed in $(($(date +%s) - start)) s; middle time $(sort -n times.txt | sed -n 200p), longest $(sort -n times.txt | tail -1)"
+          echo "RESULT ${{ matrix.mac }}: $frozen of $runs failed in $(($(date +%s) - start)) s; middle time $(sort -n times.txt | sed -n $((runs / 2))p), longest $(sort -n times.txt | tail -1)"
