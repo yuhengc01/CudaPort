@@ -714,7 +714,8 @@ CUDAPORT_SINCOS(threadgroup)
 // Metal has no 64-bit atomics for this. While a warp adds, the upper half of the number is a NaN that no
 // calculation gives, and other warps wait. The threads of a warp that add to the same number do it together, one
 // after another, with a single change to the memory: if thousands of threads waited for each other, the GPU would
-// take so long that macOS stops it.
+// take so long that macOS stops it. Every access is an exchange or the like, because a plain atomic load may
+// see an old copy in the GPU core's cache again and again, and then never notices that it is its turn.
 inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
     device metal::atomic_uint* const half_of = (device metal::atomic_uint*)p;
     const uint taken = 0x7ff8c0dau;
@@ -723,11 +724,11 @@ inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
     while (!metal::simd_all(done)) {
         if (!done && metal::all(metal::simd_broadcast_first(as_type<cudaport::metal_uint2>(ulong(p))) == as_type<cudaport::metal_uint2>(ulong(p)))) {
             cudaport::metal_uint2 now = {0, taken};  // Lower and upper half.
-            if (metal::simd_is_first() && metal::atomic_load_explicit(half_of + 1, metal::memory_order_relaxed) != taken) {
+            if (metal::simd_is_first()) {
                 now.y = metal::atomic_exchange_explicit(half_of + 1, taken, metal::memory_order_relaxed);
                 if (now.y != taken) {
                     __threadfence();
-                    now.x = metal::atomic_load_explicit(half_of, metal::memory_order_relaxed);
+                    now.x = metal::atomic_fetch_or_explicit(half_of, 0u, metal::memory_order_relaxed);
                 }
             }
             now = metal::simd_broadcast_first(now);
@@ -744,9 +745,9 @@ inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
                     }
                 }
                 if (last) {
-                    metal::atomic_store_explicit(half_of, now.x, metal::memory_order_relaxed);
+                    metal::atomic_exchange_explicit(half_of, now.x, metal::memory_order_relaxed);
                     __threadfence();
-                    metal::atomic_store_explicit(half_of + 1, now.y, metal::memory_order_relaxed);
+                    metal::atomic_exchange_explicit(half_of + 1, now.y, metal::memory_order_relaxed);
                 }
             }
         }

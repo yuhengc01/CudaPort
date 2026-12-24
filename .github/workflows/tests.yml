@@ -32,7 +32,7 @@ jobs:
       - name: Time the atomics
         run: |
           ./cudaport tests/warps.cu -o warps 2>/dev/null
-          for n in 256 2560 25600 100000 100000 100000; do echo "count $n"; CUDAPORT_TRACE=1 ./warps $n 2>&1 | grep -v exchange || true; done
+          for n in 256 2560 2560 2560 2560 2560 2560 2560 2560 5120 5120 5120 5120 25600 25600 25600 100000 100000 100000 100000; do echo "count $n"; CUDAPORT_TRACE=1 perl -e 'alarm 20; exec @ARGV' ./warps $n 2>&1 | grep -v exchange || true; done
           rm warps
       - name: Run the tests
         run: tests/run.sh
