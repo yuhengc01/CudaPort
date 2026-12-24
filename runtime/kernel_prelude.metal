@@ -367,24 +367,23 @@ inline uint __byte_perm(uint a, uint b, uint which) {
     return result;
 }
 // Two or four small numbers in one.
-#define CUDAPORT_PARTS(name, type, result) inline uint name(uint x, uint y) { \
-    const type a = as_type<type>(x), b = as_type<type>(y); return as_type<uint>(type(result)); }
-#define CUDAPORT_MORE_PARTS(name, result) CUDAPORT_PARTS(name##s2, short2, result) CUDAPORT_PARTS(name##u2, ushort2, result) \
-    CUDAPORT_PARTS(name##s4, char4, result) CUDAPORT_PARTS(name##u4, uchar4, result)
+#define CUDAPORT_PARTS(name, type, count, result) inline uint name(uint x, uint y) { \
+    const metal::vec<type, count> a = as_type<metal::vec<type, count>>(x), b = as_type<metal::vec<type, count>>(y); \
+    return as_type<uint>(metal::vec<type, count>(result)); }
+#define CUDAPORT_MORE_PARTS(name, result) CUDAPORT_PARTS(name##s2, short, 2, result) CUDAPORT_PARTS(name##u2, ushort, 2, result) \
+    CUDAPORT_PARTS(name##s4, char, 4, result) CUDAPORT_PARTS(name##u4, uchar, 4, result)
 CUDAPORT_MORE_PARTS(__vmax, metal::max(a, b))
 CUDAPORT_MORE_PARTS(__vmin, metal::min(a, b))
-CUDAPORT_PARTS(__vadd2, ushort2, a + b)
-CUDAPORT_PARTS(__vadd4, uchar4, a + b)
-CUDAPORT_PARTS(__vsub2, ushort2, a - b)
-CUDAPORT_PARTS(__vsub4, uchar4, a - b)
-inline int __dp4a(int x, int y, int sum) {
-    const int4 all = int4(as_type<char4>(x)) * int4(as_type<char4>(y));
-    return sum + all.x + all.y + all.z + all.w;
-}
-inline uint __dp4a(uint x, uint y, uint sum) {
-    const uint4 all = uint4(as_type<uchar4>(x)) * uint4(as_type<uchar4>(y));
-    return sum + all.x + all.y + all.z + all.w;
-}
+CUDAPORT_PARTS(__vadd2, ushort, 2, a + b)
+CUDAPORT_PARTS(__vadd4, uchar, 4, a + b)
+CUDAPORT_PARTS(__vsub2, ushort, 2, a - b)
+CUDAPORT_PARTS(__vsub4, uchar, 4, a - b)
+#define CUDAPORT_DP4A(type, small) inline type __dp4a(type x, type y, type sum) { \
+    const metal::vec<small, 4> a = as_type<metal::vec<small, 4>>(x), b = as_type<metal::vec<small, 4>>(y); \
+    for (int i = 0; i < 4; ++i) sum += type(a[i]) * type(b[i]); \
+    return sum; }
+CUDAPORT_DP4A(int, char)
+CUDAPORT_DP4A(uint, uchar)
 
 // Hints for the caches of NVIDIA's cards change nothing here.
 template <typename T> inline T __ldg(device const T* p) { return *p; }

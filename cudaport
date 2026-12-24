@@ -549,6 +549,11 @@ def to_metal(tokens, types, in_function=False):
                 out.append(f"thread {run}")  # What a method returns.
                 i = end
                 continue
+            if not in_function and after and text(solid(tokens[end:equals])) == "&&" and tokens[equals].kind == "word" \
+                    and tokens[next_solid(tokens, equals + 1)].text in (",", ")"):
+                out.append(f"const {run} ")  # A method's T&& can be in any memory, so it gets a copy, which it cannot change.
+                i = equals
+                continue
             if after == "=" and tokens[name].kind == "word" and (in_function or stop is not None):
                 if stop is None or tokens[stop].text != ";":
                     raise Refused(t, "declare one reference variable at a time in device code")
