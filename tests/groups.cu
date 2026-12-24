@@ -38,7 +38,7 @@ __global__ void groups(const float* in, float* sums, long long* long_sums, int* 
     others[i] = neighbour() + twice(i) + cg::reduce(four, i, cg::greater<int>()) + four.any(i % 8 == 0);
     if (i % 3 == 0) {
         auto together = cg::coalesced_threads();
-        others[i] += 1000 * together.shfl(i, 1) + together.size() + together.thread_rank();
+        others[i] += 1000 * together.shfl(i, 1) + together.size() + together.thread_rank() + 100 * __popc(__ballot(i % 2 == 0));
     }
 }
 
@@ -64,7 +64,8 @@ int main() {
         int other = first + (i - first + 1) % THREADS + 2 * i + i / 4 * 4 + 3 + (i / 4 % 2 == 0);
         if (i % 3 == 0) {
             const int lowest = (warp + 2) / 3 * 3;
-            other += 1000 * (lowest + 3) + (warp + 31 - lowest) / 3 + 1 + (i - lowest) / 3;
+            other += 1000 * (lowest + 3) + (warp + 31 - lowest) / 3 + 1 + (i - lowest) / 3 +
+                100 * ((warp + 31 - (warp + 5) / 6 * 6) / 6 + 1);
         }
         if (sums[i] != sum || long_sums[i] != long_sum || others[i] != other) {
             if (++wrong <= 5) printf("%d: %g %lld %d, expected %g %lld %d\n", i, sums[i], long_sums[i], others[i], sum, long_sum, other);
