@@ -56,3 +56,67 @@ jobs:
         with:
           name: random
           path: benchmark/results/random*
+  wait:  # Temporary: how can a block see what another block wrote while both run?
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-15, macos-26]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 10
+    steps:
+      - name: Compare ways of reading
+        run: |
+          cat > wait.swift <<'E'
+          import Metal
+          let gpu = MTLCreateSystemDefaultDevice()!, queue = gpu.makeCommandQueue()!
+          let ways: [(String, String, String, String)] = [
+              ("volatile", "volatile device int*", "done[next]", "done[block.x] = 1;"),
+              ("coherent", "volatile coherent(device) device int*", "done[next]", "done[block.x] = 1;"),
+              ("coherent, not volatile", "coherent(device) device int*", "done[next]", "done[block.x] = 1;"),
+              ("volatile and fence", "volatile device int*", "(atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device), done[next])", "done[block.x] = 1; atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);"),
+              ("atomic load", "device atomic_int*", "atomic_load_explicit(done + next, memory_order_relaxed)", "atomic_store_explicit(done + block.x, 1, memory_order_relaxed);"),
+              ("atomic or", "device atomic_int*", "atomic_fetch_or_explicit(done + next, 0, memory_order_relaxed)", "atomic_store_explicit(done + block.x, 1, memory_order_relaxed);"),
+              ("volatile, atomic or every 64 turns", "volatile device int*", "(turns % 64 ? done[next] : atomic_fetch_or_explicit((device atomic_int*)(done + next), 0, memory_order_relaxed))", "done[block.x] = 1;"),
+          ]
+          for (name, type, read, write) in ways {
+              let source = """
+              #include <metal_stdlib>
+              using namespace metal;
+              kernel void chain(\(type) done [[buffer(0)]], device atomic_int* gave_up [[buffer(1)]], constant int& most [[buffer(2)]], uint3 block [[threadgroup_position_in_grid]],
+                                uint3 grid [[threadgroups_per_grid]], uint i [[thread_index_in_threadgroup]]) {
+                  if (i) return;
+                  const uint next = block.x + 1;
+                  int turns = 0;
+                  for (; next < grid.x && !\(read); turns++) {
+                      if (turns < most) continue;
+                      atomic_fetch_add_explicit(gave_up, 1, memory_order_relaxed);
+                      break;
+                  }
+                  \(write)
+                  atomic_fetch_max_explicit(gave_up + 1, turns, memory_order_relaxed);
+              }
+              """
+              do {
+                  let library = try gpu.makeLibrary(source: source, options: nil)
+                  let pipeline = try gpu.makeComputePipelineState(function: library.makeFunction(name: "chain")!)
+                  var found: [String] = []
+                  for blocks in [8, 64, 512] {
+                      for _ in 0..<3 {
+                          let done = gpu.makeBuffer(length: 4096)!, gaveUp = gpu.makeBuffer(length: 8)!
+                          var most: Int32 = 1000000
+                          memset(done.contents(), 0, 4096); memset(gaveUp.contents(), 0, 8)
+                          let work = queue.makeCommandBuffer()!, encoder = work.makeComputeCommandEncoder()!
+                          encoder.setComputePipelineState(pipeline)
+                          encoder.setBuffer(done, offset: 0, index: 0); encoder.setBuffer(gaveUp, offset: 0, index: 1)
+                          encoder.setBytes(&most, length: 4, index: 2)
+                          encoder.dispatchThreadgroups(MTLSize(width: blocks, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                          encoder.endEncoding(); work.commit(); work.waitUntilCompleted()
+                          let result = gaveUp.contents().bindMemory(to: Int32.self, capacity: 2)
+                          found.append("\(result[0])/\(blocks) (\(result[1]) turns, \(Int((work.gpuEndTime - work.gpuStartTime) * 1e6)) us)\(work.error == nil ? "" : " ERROR")")
+                      }
+                  }
+                  print("RESULT \(name): gave up", found.joined(separator: ", "))
+              } catch { print("RESULT \(name): does not compile:", String(describing: error).prefix(400)) }
+          }
+          E
+          swiftc -O wait.swift -o wait && ./wait
