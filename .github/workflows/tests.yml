@@ -40,6 +40,13 @@ jobs:
           persist-credentials: false
       - name: Compare the GPU with the CPU in some random programs
         run: benchmark/run.py random --count 15 --jobs 3 --memory 3000
+      - name: Make sure that the comparison notices small mistakes
+        run: |
+          cp -R . ../broken && cd ../broken && rm -rf benchmark/results
+          sed -i '' 's/^inline float fmaf(float a, float b, float c) .*/inline float fmaf(float a, float b, float c) { return metal::nextafter(metal::fma(a, b, c), 0.0f); }/' runtime/kernel_prelude.metal
+          ! cmp -s runtime/kernel_prelude.metal "$GITHUB_WORKSPACE/runtime/kernel_prelude.metal"
+          benchmark/run.py random --count 8 --jobs 3 --memory 3000 > broken.txt || true
+          cat broken.txt; grep -q ^WRONG broken.txt
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

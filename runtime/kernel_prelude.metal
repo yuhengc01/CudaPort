@@ -218,11 +218,12 @@ inline float erff(float x) {
     return 1.1283791671f * x * metal::exp(-x * x) * (1 + sum);
 }
 inline float erfcf(float x) {
-    if (x < 2) return 1 - erff(x);
+    if (x < 0.8f) return 1 - erff(x);
     if (x > 11) return 0;
+    const float square = x * x;
     float below = x;  // The continued fraction x + (1/2) / (x + 1 / (x + (3/2) / ...)).
-    for (int n = 40; n > 0; --n) below = x + 0.5f * n / below;
-    return 0.5641895835f * metal::exp(-x * x) / below;
+    for (int n = 10 + int(40 / square); n > 0; --n) below = x + 0.5f * n / below;
+    return 0.5641895835f * (metal::exp(-square) * (1 - metal::fma(x, x, -square))) / below;
 }
 inline float hypot(float x, float y) { return hypotf(x, y); }
 inline float cbrt(float x) { return cbrtf(x); }

@@ -688,12 +688,13 @@ inline double_cuda erf(double_cuda x) {
     for (int n = 38; n > 0; --n) sum = (1 + sum) * 2 * x * x / (2 * n + 1);
     return CUDAPORT_F64(0x3ff20dd750429b6dul) * x * exp(-x * x) * (1 + sum);
 }
-inline double_cuda erfc(double_cuda x) {
-    if (x < 2) return 1 - erf(x);
+inline double_cuda erfc(double_cuda x) {  // As erfcf.
+    if (x < 1) return 1 - erf(x);
     if (x > 28) return 0;
+    const double_cuda square = x * x;
     double_cuda below = x;
-    for (int n = 110; n > 0; --n) below = x + 0.5f * n / below;
-    return CUDAPORT_F64(0x3fe20dd750429b6dul) * exp(-x * x) / below;
+    for (int n = 20 + int(180 / float(square)); n > 0; --n) below = x + 0.5f * n / below;
+    return CUDAPORT_F64(0x3fe20dd750429b6dul) * (exp(-square) * (1 - fma(x, x, -square))) / below;
 }
 inline double_cuda __dadd_rn(double_cuda a, double_cuda b) { return a + b; }
 inline double_cuda __dsub_rn(double_cuda a, double_cuda b) { return a - b; }
@@ -710,26 +711,45 @@ CUDAPORT_SINCOS(thread)
 CUDAPORT_SINCOS(threadgroup)
 #undef CUDAPORT_SINCOS
 
-// Metal has no 64-bit atomics for this. While a thread adds, the upper half of the number is a NaN that no
-// calculation gives, and the other threads wait. The threads of a warp run together, so the one that adds must
-// finish inside the loop: if it left the loop first, it would wait for the others while they wait for it.
-// simd_all keeps the compiler from moving the work out of the loop.
+// Metal has no 64-bit atomics for this. While a warp adds, the upper half of the number is a NaN that no
+// calculation gives, and other warps wait. The threads of a warp that add to the same number do it together, one
+// after another, with a single change to the memory: if thousands of threads waited for each other, the GPU would
+// take so long that macOS stops it.
 inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
     device metal::atomic_uint* const half_of = (device metal::atomic_uint*)p;
     const uint taken = 0x7ff8c0dau;
     double_cuda old = 0;
     bool done = false;
     while (!metal::simd_all(done)) {
-        if (done) continue;
-        const uint high = metal::atomic_exchange_explicit(half_of + 1, taken, metal::memory_order_relaxed);
-        if (high == taken) continue;
-        __threadfence();
-        old = CUDAPORT_F64((ulong(high) << 32) | metal::atomic_load_explicit(half_of, metal::memory_order_relaxed));
-        const double_cuda sum = old + value;
-        metal::atomic_store_explicit(half_of, uint(sum.bits), metal::memory_order_relaxed);
-        __threadfence();
-        metal::atomic_store_explicit(half_of + 1, uint(sum.bits >> 32), metal::memory_order_relaxed);
-        done = true;
+        if (!done && metal::all(metal::simd_broadcast_first(as_type<metal::uint2>(ulong(p))) == as_type<metal::uint2>(ulong(p)))) {
+            metal::uint2 now = {0, taken};  // Lower and upper half.
+            if (metal::simd_is_first() && metal::atomic_load_explicit(half_of + 1, metal::memory_order_relaxed) != taken) {
+                now.y = metal::atomic_exchange_explicit(half_of + 1, taken, metal::memory_order_relaxed);
+                if (now.y != taken) {
+                    __threadfence();
+                    now.x = metal::atomic_load_explicit(half_of, metal::memory_order_relaxed);
+                }
+            }
+            now = metal::simd_broadcast_first(now);
+            if (now.y != taken) {
+                const bool last = metal::simd_prefix_exclusive_sum(1u) + 1 == metal::simd_sum(1u);
+                while (!metal::simd_all(done)) {
+                    if (!done) {
+                        const double_cuda before = CUDAPORT_F64(as_type<ulong>(now));
+                        now = metal::simd_broadcast_first(as_type<metal::uint2>((before + value).bits));
+                        if (metal::simd_is_first()) {
+                            old = before;
+                            done = true;
+                        }
+                    }
+                }
+                if (last) {
+                    metal::atomic_store_explicit(half_of, now.x, metal::memory_order_relaxed);
+                    __threadfence();
+                    metal::atomic_store_explicit(half_of + 1, now.y, metal::memory_order_relaxed);
+                }
+            }
+        }
     }
     return old;
 }
