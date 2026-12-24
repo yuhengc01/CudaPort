@@ -42,7 +42,7 @@ struct coalesced_group {
 };
 
 inline thread_block this_thread_block(cudaport_context here) { return thread_block{here}; }
-inline coalesced_group coalesced_threads(cudaport_context here) { return coalesced_group{here, __ballot(true)}; }
+inline coalesced_group coalesced_threads(cudaport_context here) { return coalesced_group{here, __activemask()}; }
 template <uint Size, typename Group> inline thread_block_tile<Size> tiled_partition(Group group) {
     static_assert(Size <= 32 && (Size & (Size - 1)) == 0, "a tile has 1, 2, 4, 8, 16 or 32 threads");
     return thread_block_tile<Size>{group.here};

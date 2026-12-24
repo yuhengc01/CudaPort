@@ -359,7 +359,11 @@ inline void __threadfence_block() {
 constant int warpSize = 32;
 inline void __syncwarp(uint = ~0u) { metal::simdgroup_barrier(CUDAPORT_ALL_MEMORY); }
 inline uint __activemask() { return uint(metal::simd_vote::vote_t(metal::simd_active_threads_mask())); }
-inline uint __ballot_sync(uint mask, bool vote) { return uint(metal::simd_vote::vote_t(metal::simd_ballot(vote))) & mask; }
+inline uint __activemask() { return uint(metal::simd_vote::vote_t(metal::simd_active_threads_mask())); }
+inline uint __ballot_sync(uint mask, bool vote) {
+    // The compiler moves a ballot(true) out of an if, so ask for the active threads separately.
+    return uint(metal::simd_vote::vote_t(metal::simd_ballot(vote))) & __activemask() & mask;
+}
 inline int __any_sync(uint mask, bool vote) { return __ballot_sync(mask, vote) != 0; }
 inline int __all_sync(uint mask, bool vote) { return __ballot_sync(mask, !vote) == 0; }
 inline uint __ballot(bool vote) { return __ballot_sync(~0u, vote); }
@@ -468,6 +472,8 @@ namespace thrust {
 template <typename T> struct plus { T operator()(const T a, const T b) const { return a + b; } };
 template <typename T> struct minus { T operator()(const T a, const T b) const { return a - b; } };
 template <typename T> struct multiplies { T operator()(const T a, const T b) const { return a * b; } };
+template <typename T> struct divides { T operator()(const T a, const T b) const { return a / b; } };
+template <typename T> struct identity { T operator()(const T a) const { return a; } };
 template <typename T> struct minimum { T operator()(const T a, const T b) const { return b < a ? b : a; } };
 template <typename T> struct maximum { T operator()(const T a, const T b) const { return a < b ? b : a; } };
 template <typename T> struct less { bool operator()(const T a, const T b) const { return a < b; } };

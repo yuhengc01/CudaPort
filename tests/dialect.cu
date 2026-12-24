@@ -17,6 +17,10 @@ __device__ int put(const int *__restrict__ from, volatile int *to, int i) { to[i
 __device__ void add_to(int& sum, const int value) { sum += value; }
 struct Copied { int v; HD Copied(int v) : v(v) {} HD Copied(const Copied& other) : v(other.v + 1) {} };
 struct Total { int sum; HD Total& operator+=(int x) { sum += x; return *this; } HD int& get() { int& same = sum; same += 0; return sum; } };
+template <typename T, int N, int M> __device__ T area(T x) {
+    const T product = N * M;
+    return N < M ? product * x : product;
+}
 #define EXTRA
 #if defined(__cplusplus)
 extern "C"
@@ -63,7 +67,7 @@ __global__ void dialect(REAL *__restrict__ out, const REAL *in, Row *rows, std::
         using Mine = Four<int>;
         int numbers[8] = {0, 1, 2, 3, 4, 5, 6, 7};
         const Four<int>* fours = reinterpret_cast<const Four<int>*>(numbers);
-        last->a = mine.a + total.get() + (((Mine*)numbers)[1].b - fours[1].b) + split_up(0, 0);
+        last->a = mine.a + total.get() + (((Mine*)numbers)[1].b - fours[1].b) + split_up(0, 0) + area<int, 0, 5>(7);
         last->b = NULL == last ? 0 : 1;
     }
     static constexpr float quarter = 3.14159265358979 / 4;

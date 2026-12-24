@@ -222,8 +222,9 @@ class Item:
         else:
             self.kind, self.name = self.classify()
         self.names = self.names or ([self.name] if self.name else [])
-        self.types = {metal_name(t.text) for t in self.about.template if t.kind == "word"} - {
-            "template", "typename", "class"}
+        template = solid(self.about.template)
+        self.types = {metal_name(t.text) for last, t in zip(template, template[1:])
+                      if last.text in ("typename", "class", ".") and t.kind == "word"} - {"std"}
         if self.kind in ("function", "kernel"):  # And the types that it defines for itself.
             words = self.solid
             for i, t in enumerate(words[:-2]):
@@ -851,12 +852,11 @@ class Context:
 
     def size_for_any_type(self, item, base, name, sizes):
         """How much memory a function's variable needs at most, because the kernel cannot know a template's types."""
-        template = solid(item.about.template)
-        of_types = {t.text for last, t in zip(template, template[1:]) if last.text in ("typename", "class")}
-        if (item.types - of_types - BUILTIN_TYPES) & {metal_name(t.text) for t in sizes + base}:
+        numbers = {metal_name(t.text) for t in item.about.template if t.kind == "word"} - item.types - BUILTIN_TYPES
+        if numbers & {metal_name(t.text) for t in sizes + base}:
             raise Refused(name, f"the size of the __shared__ variable {name.text} depends on a template's number, which is "
                                 "only supported in kernels yet")
-        kind = "cudaport::metal_uint4" if of_types & {t.text for t in base} else to_metal(spaced(base), self.types).strip()
+        kind = "cudaport::metal_uint4" if item.types & {metal_name(t.text) for t in base} else to_metal(spaced(base), self.types).strip()
         return f"sizeof({kind}{to_metal(spaced(sizes), self.types)})"
 
     def make_pools(self, tokens):
