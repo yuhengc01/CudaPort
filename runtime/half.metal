@@ -21,3 +21,19 @@ inline ushort __half_as_ushort(half a) { return as_type<ushort>(a); }
 inline half __ushort_as_half(ushort a) { return as_type<half>(a); }
 inline ushort __bfloat16_as_ushort(bfloat a) { return as_type<ushort>(a); }
 inline bfloat __ushort_as_bfloat16(ushort a) { return as_type<bfloat>(a); }
+#define CUDAPORT_PAIR_ATOMIC(memory, pair) \
+    inline pair atomicAdd(memory pair* p, pair value) { \
+        uint old = *(memory volatile uint*)p; \
+        for (uint seen;; old = seen) { \
+            seen = atomicCAS((memory uint*)p, old, as_type<uint>(pair(as_type<pair>(old) + value))); \
+            if (seen == old) return as_type<pair>(old); \
+        } \
+    }
+#define CUDAPORT_HALF_ATOMIC(type, pair) \
+    CUDAPORT_PAIR_ATOMIC(device, pair) CUDAPORT_PAIR_ATOMIC(threadgroup, pair) \
+    inline type atomicAdd(device type* p, type value) { /* Metal has none this small, so add -0 to the other half. */ \
+        return (ulong)p & 2 ? atomicAdd((device pair*)(p - 1), pair(type(-0.0f), value)).y \
+                            : atomicAdd((device pair*)p, pair(value, type(-0.0f))).x; \
+    }
+CUDAPORT_HALF_ATOMIC(half, half2)
+CUDAPORT_HALF_ATOMIC(bfloat, bfloat2)

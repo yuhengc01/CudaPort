@@ -18,7 +18,20 @@ __device__ void add_to(int& sum, const int value) { sum += value; }
 struct Copied { int v; HD Copied(int v) : v(v) {} HD Copied(const Copied& other) : v(other.v + 1) {} };
 struct Total { int sum; HD Total& operator+=(int x) { sum += x; return *this; } HD int& get() { int& same = sum; same += 0; return sum; } };
 #define EXTRA
-#define LAUNCH(kernel, count, ...) kernel<<<1, count>>>(__VA_ARGS__)
+#if defined(__cplusplus)
+extern "C"
+#endif
+int only_declared(int x);
+#ifdef __CUDACC__
+__device__
+#endif
+inline int split_up(int a
+#ifdef __CUDACC__
+                    , int b
+#endif
+                    ) { return max((unsigned char)a, b); }
+template <typename T> struct Four { T a, b, c, d; };
+template <> struct Four<char> { int all; };
 namespace {
 __global__ void dialect(REAL *__restrict__ out, const REAL *in, Row *rows, std::size_t n
 #ifdef EXTRA
@@ -47,7 +60,10 @@ __global__ void dialect(REAL *__restrict__ out, const REAL *in, Row *rows, std::
         (total += 3) += 4;
         Pair mine;
         memcpy(&mine, pairs, sizeof(mine));
-        last->a = mine.a + total.get();
+        using Mine = Four<int>;
+        int numbers[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        const Four<int>* fours = reinterpret_cast<const Four<int>*>(numbers);
+        last->a = mine.a + total.get() + (((Mine*)numbers)[1].b - fours[1].b) + split_up(0, 0);
         last->b = NULL == last ? 0 : 1;
     }
     static constexpr float quarter = 3.14159265358979 / 4;
@@ -66,6 +82,9 @@ int main() {
     cudaMemcpy(in, numbers, sizeof numbers, cudaMemcpyHostToDevice);
     Pair *last, end;
     cudaMalloc(&last, sizeof end);
+#define LAUNCH(kernel, count, ...) \
+    kernel \
+        <<<1, count>>>(__VA_ARGS__)
     LAUNCH(dialect, COUNT, out, in, rows, COUNT, last);
     cudaMemcpy(&end, last, sizeof end, cudaMemcpyDeviceToHost);
     float scale = 3, shift = 1;

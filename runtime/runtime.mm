@@ -446,7 +446,7 @@ cudaError_t cudaGetDeviceProperties(cudaDeviceProp* p, int device) {
     *p = {};
     std::snprintf(p->name, sizeof p->name, "%s", s.device.name.UTF8String);
     p->totalGlobalMem = s.device.recommendedMaxWorkingSetSize;
-    p->sharedMemPerBlock = s.device.maxThreadgroupMemoryLength;
+    p->sharedMemPerBlock = p->sharedMemPerBlockOptin = s.device.maxThreadgroupMemoryLength;
     p->memPitch = p->totalConstMem = INT32_MAX;
     p->warpSize = 32;
     p->maxThreadsPerBlock = p->maxThreadsPerMultiProcessor = 1024;

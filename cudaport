@@ -224,6 +224,15 @@ class Item:
         self.names = self.names or ([self.name] if self.name else [])
         self.types = {metal_name(t.text) for t in self.about.template if t.kind == "word"} - {
             "template", "typename", "class"}
+        if self.kind in ("function", "kernel"):  # And the types that it defines for itself.
+            words = self.solid
+            for i, t in enumerate(words[:-2]):
+                if (t.text == "using" and words[i + 2].text == "=") or (
+                        t.text in ("struct", "union", "class", "enum") and words[i + 2].text in ("{", ":")):
+                    self.types.add(metal_name(words[i + 1].text))
+                elif t.text == "typedef":
+                    end = next(j for j in range(i, len(words)) if words[j].text == ";")
+                    self.types |= {metal_name(words[end - 1].text)} if words[end - 1].kind == "word" else set()
 
     def classify(self):
         """Kind and name of something device code might use."""
@@ -286,9 +295,11 @@ class Item:
 
 
 def separate_variables(item):
-    """[item], or one item for each variable of '__device__ int a, b;'."""
-    first, *others = split_commas(item.solid[:-1]) if item.kind == "device variable" else [None]
-    if not others:
+    """[item], or one item for each variable of '__device__ int a, b;' or 'const int a = 1, b = 2;'."""
+    if item.kind not in ("device variable", "constant") or any(t.kind == "directive" for t in item.tokens):
+        return [item]
+    first, *others = split_commas(item.solid[:-1])
+    if not others or (item.kind == "constant" and not all(o[0].kind == "word" and o[1:2] and o[1].text in "=[({" for o in others)):
         return [item]
     name = [t.text for t in first].index(Item(first + item.solid[-1:]).name)
     while first[name - 1].text == "*":
@@ -457,9 +468,7 @@ def to_metal(tokens, types, in_function=False):
             i += 1
             continue
         # A run of type words: 'const unsigned long long', 'Body', ...
-        end = i
-        while end < len(tokens) and (tokens[end].kind == "space" or tokens[end].text in type_words):
-            end += 1
+        end = type_end(tokens, i, type_words)
         run = re.sub(r"\blong\s+long\b", "long", text(tokens[i:end]))
         if end < len(tokens) and tokens[end].text == "&":
             name = next_solid(tokens, end + 1)
@@ -504,6 +513,18 @@ def to_metal(tokens, types, in_function=False):
     return "".join(out)
 
 
+def type_end(tokens, i, type_words):
+    """Index after the type that starts at i, such as 'const unsigned int' or 'Vec4<T>', and after the space behind it."""
+    last = ""
+    while i < len(tokens) and (tokens[i].kind == "space" or tokens[i].text in type_words or (
+            tokens[i].text == "<" and last in type_words - BUILTIN_TYPES - QUALIFIERS - {"auto"})):
+        if tokens[i].text == "<":
+            i = closing(tokens, i, ("<", ">"))
+        last = last if tokens[i].kind == "space" else tokens[i].text
+        i += 1
+    return i
+
+
 def pointer_cast(tokens, i, type_words):
     """For '(T*)value' or 'reinterpret_cast<T*>' at i: the tokens T*, where the value starts, and where it ends."""
     if tokens[i].text in ("reinterpret_cast", "static_cast", "const_cast"):
@@ -515,10 +536,8 @@ def pointer_cast(tokens, i, type_words):
             return None
     else:
         return None
-    first = end = next_solid(tokens, start + 1)
-    while end < len(tokens) and (tokens[end].kind == "space" or tokens[end].text in type_words):
-        end += 1
-    stars = end
+    first = next_solid(tokens, start + 1)
+    end = stars = type_end(tokens, first, type_words)
     while end < len(tokens) and (tokens[end].text in ("*", "const") or tokens[end].kind == "space"):
         end += 1
     if first == stars or end >= len(tokens) or tokens[end].text != close:
@@ -1115,7 +1134,7 @@ def to_host(tokens, lambdas):
             i = end
             continue
         if t.kind != "launch":
-            out.append(t.text)
+            out.append(macro_to_host(t, lambdas) if t.kind == "directive" and "<<<" in t.text else t.text)
             i += 1
             continue
         end = call = None
@@ -1136,11 +1155,20 @@ def to_host(tokens, lambdas):
     return "".join(out)
 
 
+def macro_to_host(t, lambdas):
+    """A macro that launches a kernel, on one line because a launch may span several."""
+    define = re.match(r"#\s*define\s+\w+(\([^)]*\))?", t.text)
+    if not define:
+        return t.text
+    body = tokenize(t.text[define.end():].replace("\\\n", " "), t.file)
+    return define.group() + to_host([x._replace(line=t.line) for x in body], lambdas) + "\n" * t.text.count("\n")
+
+
 def launched_name(out, launch):
     """Take the kernel's name, such as a::b<int>, off the end of the code before <<<."""
     name, depth = [], 0
     while out:
-        last = name[0] if name else ""
+        last = next((piece for piece in name if piece.strip()), "")
         if depth == 0 and out[-1].strip() and not (
                 out[-1] in (">", ":") or (re.match(r"[A-Za-z_]\w*$", out[-1]) and last in ("", "<", ":"))):
             break
@@ -1228,15 +1256,28 @@ def without_struct(item, types):
         name = next_solid(item.tokens, i + 1)
         after = next_solid(item.tokens, name + 1)
         if t.text in ("struct", "union", "enum") and after < len(item.tokens) and item.tokens[name].text in types and \
-                item.tokens[after].text not in ("{", ":", ";"):
+                item.tokens[after].text not in ("{", ":", ";", "<"):
             continue
         tokens.append(t)
     return Item(tokens) if len(tokens) < len(item.tokens) else item
 
 
+def open_conditions(tokens):
+    """The #ifs and #endifs among these tokens whose other half is somewhere else."""
+    left = []
+    for t in tokens:
+        word = re.match(r"#\s*(\w*)", t.text).group(1) if t.kind == "directive" else ""
+        if word == "endif" and any(w.startswith("if") for w, _ in left):
+            while not left.pop()[0].startswith("if"):
+                pass
+        elif word in ("if", "ifdef", "ifndef", "elif", "else", "endif"):
+            left.append((word, t.text))
+    return "".join(f"\n{code}\n" for _, code in left)
+
+
 def settle_conditions(item, defined):
     """Decide the #ifdefs between a kernel's parameters, because a launch has to know them."""
-    if item.kind != "kernel":
+    if item.kind not in ("kernel", "function") or item.about.opener != "(":
         return item
     start = item.about.at
     end = closing(item.tokens, start)
@@ -1249,6 +1290,8 @@ def settle_conditions(item, defined):
             continue
         found = re.match(r"#\s*(ifdef|ifndef|if\s+defined|if\s*!\s*defined|else|endif)\b[\s(]*(\w*)[\s)]*(//.*|/\*.*)?$", t.text)
         if not found:
+            if item.kind == "function":
+                return item
             raise Refused(t, "this condition between a kernel's parameters is not supported yet; use #ifdef")
         if found[1] == "endif":
             on.pop()
@@ -1263,7 +1306,7 @@ def translate(path, folders, defines):
     """Return the C++ host program for one .cu file, with its Metal kernels embedded."""
     items = Reader(folders).read(path)
     own_types = {name for item in items for name in item.type_names}
-    defined = {name for item in items if item.kind == "directive" for name in item.names} | {d.split("=")[0] for d in defines}
+    defined = {"__CUDACC__", "__cplusplus"} | {name for item in items if item.kind == "directive" for name in item.names} | {d.split("=")[0] for d in defines}
     items = [settle_conditions(without_struct(item, own_types), defined) for item in items]
     included = [found[1] for item in items if item.kind == "directive"
                 for found in [re.match(r'#\s*include\s*[<"]([^>"]+)', item.directive)] if found]
@@ -1330,10 +1373,7 @@ def translate(path, folders, defines):
         if item.kind == "directive":
             if i in needed or re.match(r"#\s*(if|ifdef|ifndef|elif|else|endif|undef)\b", item.directive):
                 metal.append("\n" + re.sub(r"\blong\s+long\b", "long", context.in_macro(metal_name(item.directive))) + "\n")
-            define = re.match(r"#\s*define\s+\w+(\([^)]*\))?", item.directive)
-            if define and "<<<" in item.directive:
-                code = code.replace(item.directive, define.group() + to_host(
-                    [t._replace(line=item.line) for t in tokenize(item.directive[define.end():], item.file)], lambdas))
+            code = to_host(item.tokens, lambdas)
             if item.line == 0:  # Added by us, so not a line of any file.
                 host.append(f"\n{code}\n")
                 position = None
@@ -1354,7 +1394,7 @@ def translate(path, folders, defines):
             if kernel.body is None:
                 code += ";"
             else:
-                metal.append(metal_kernel(kernel, names[i], types, context))
+                metal.append(metal_kernel(kernel, names[i], types | item.types, context))
                 name = f'"{names[i]}"'
                 if kernel.template:  # One Metal kernel for each combination that the program uses.
                     spaces_now = [s for s in namespaces if s]
@@ -1376,12 +1416,15 @@ def translate(path, folders, defines):
                     words[:1] == ["namespace"] and words[2:3] == ["="] and words[3] in own_spaces | {"cooperative_groups"}):
                 metal.append(f"\n{text(spaced(item.solid))}\n")
             if i in needed:
-                code = line_of(item.tokens[0]) + metal_item(item, types, context)
+                split = open_conditions(item.tokens[:item.about.at]) if item.kind == "function" else ""
+                code = split + line_of(item.tokens[0]) + metal_item(item, types, context)
                 if i in maybe:
                     code = f"\n#if {' || '.join(f'defined(CUDAPORT_USES_{name})' for name in maybe[i])}\n{code}\n#endif\n"
                 metal.append(code)
+            else:
+                metal.append(open_conditions(item.tokens))
             if item.kind == "function" and not {"__host__", "constexpr"} & set(item.front):
-                code = ""
+                code = open_conditions(item.tokens)
             else:
                 code = to_host(item.tokens, lambdas)
             if item.kind == "shared variable":

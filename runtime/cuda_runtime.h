@@ -157,7 +157,7 @@ const char* cudaGetErrorName(cudaError_t error);
 // The Mac's GPU is device 0, the only one.
 struct cudaDeviceProp {
     char name[256];
-    size_t totalGlobalMem, sharedMemPerBlock, memPitch, totalConstMem, textureAlignment;
+    size_t totalGlobalMem, sharedMemPerBlock, sharedMemPerBlockOptin, memPitch, totalConstMem, textureAlignment;
     int regsPerBlock, warpSize, maxThreadsPerBlock, maxThreadsDim[3], maxGridSize[3], clockRate, memoryClockRate;
     int memoryBusWidth, l2CacheSize, major, minor, multiProcessorCount, maxThreadsPerMultiProcessor, deviceOverlap;
     int kernelExecTimeoutEnabled, integrated, canMapHostMemory, computeMode, concurrentKernels, ECCEnabled;

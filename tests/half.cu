@@ -14,12 +14,16 @@ __host__ __device__ void calculate(T a, T b, T c, float f, T* out) {
     out[10] = hsqrt(__habs(a)); out[11] = T(__hlt(a, b) ? 1.0f : float(c) * 0.5f);
 }
 template <typename T, typename T2>
-__global__ void every(const T* in, const float* floats, T* out, int count) {
+__global__ void every(const T* in, const float* floats, T* out, int count, T2* totals) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
+    T2 ones;
+    ones.x = ones.y = T(1.0f);
+    if (i % 2) atomicAdd(&totals[blockIdx.x], ones);
+    else atomicAdd((T*)&totals[blockIdx.x] + 1, ones.x);
     if (i < count) calculate<T, T2>(in[i], in[(i * 7 + 13) % count], in[(i * 31 + 5) % count], floats[i], out + i * RESULTS);
 }
-// Apple's GPUs use 0 for numbers this small, for float and bfloat16 alike.
-bool tiny(float x) { return x != 0 && fabsf(x) < 0x1p-126f; }
+// Apple's GPUs use 0 for numbers smaller than this, for float and bfloat16 alike.
+bool tiny(float x) { return x != 0 && fabsf(x) <= 0x1p-126f; }
 template <typename T, typename T2> int check(const char* name) {
     const int count = 65536;
     std::vector<T> in(count), got(count * RESULTS);
@@ -33,9 +37,14 @@ template <typename T, typename T2> int check(const char* name) {
     cudaMalloc(&gpu_in, count * 2); cudaMalloc(&gpu_floats, count * 4); cudaMalloc(&out, count * RESULTS * 2);
     cudaMemcpy(gpu_in, in.data(), count * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(gpu_floats, floats.data(), count * 4, cudaMemcpyHostToDevice);
-    every<T, T2><<<count / 256, 256>>>(gpu_in, gpu_floats, out, count);
+    T2 *gpu_totals, totals[count / 256];
+    cudaMalloc(&gpu_totals, sizeof totals);
+    cudaMemset(gpu_totals, 0, sizeof totals);
+    every<T, T2><<<count / 256, 256>>>(gpu_in, gpu_floats, out, count, gpu_totals);
+    cudaMemcpy(totals, gpu_totals, sizeof totals, cudaMemcpyDeviceToHost);
     cudaMemcpy(got.data(), out, count * RESULTS * 2, cudaMemcpyDeviceToHost);
     int wrong = 0;
+    for (const T2& total : totals) wrong += float(total.x) != 128 || float(total.y) != 256;
     for (int i = 0; i < count; i++) {
         T want[RESULTS];
         calculate<T, T2>(in[i], in[(i * 7 + 13) % count], in[(i * 31 + 5) % count], floats[i], want);

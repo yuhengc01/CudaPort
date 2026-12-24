@@ -153,6 +153,18 @@ typedef long clock_t;
 #define uintptr_t ulong
 #define INT64_C(x) x##l
 #define UINT64_C(x) x##ul
+#define INT8_MIN (-128)
+#define INT8_MAX 127
+#define UINT8_MAX 255
+#define INT16_MIN (-32768)
+#define INT16_MAX 32767
+#define UINT16_MAX 65535
+#define INT32_MIN INT_MIN
+#define INT32_MAX INT_MAX
+#define UINT32_MAX UINT_MAX
+#define INT64_MIN LONG_MIN
+#define INT64_MAX LONG_MAX
+#define UINT64_MAX ULONG_MAX
 #define LLONG_MAX LONG_MAX
 #define LLONG_MIN LONG_MIN
 #define ULLONG_MAX ULONG_MAX
@@ -176,6 +188,12 @@ using metal::isinf;
 using metal::isnan;
 using metal::max;
 using metal::min;
+#define CUDAPORT_MIXED(name) \
+    template <typename T, typename U, typename = typename metal::enable_if< \
+        !metal::is_same<T, U>::value && metal::is_arithmetic<T>::value && metal::is_arithmetic<U>::value>::type> \
+    inline auto name(T a, U b) -> decltype(a + b) { return metal::name(decltype(a + b)(a), decltype(a + b)(b)); }
+CUDAPORT_MIXED(max)
+CUDAPORT_MIXED(min)
 
 #define CUDAPORT_MATH1(name) \
     inline float name(float x) { return metal::name(x); } \
