@@ -52,29 +52,53 @@ jobs:
         with:
           name: random
           path: benchmark/results/random*
-  freeze:  # Temporary: how often do many threads that add to one double freeze the GPU, alone and next to other work?
+  freeze:  # Temporary: which of these operations freezes the GPU when many threads do it at once?
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Count
         run: |
-          ./cudaport tests/queue.cu -o queue
-          for wait in 256 4096; do
-            sed -i '' "s/^#define CUDAPORT_LONGEST_WAIT .*/#define CUDAPORT_LONGEST_WAIT ${wait}u/" runtime/double.metal
-            ./cudaport tests/warps.cu -o warps_$wait
-          done
-          for load in no yes; do
-            if [ $load = yes ]; then (while [ ! -e stop ]; do ./queue > /dev/null 2>&1; done) & fi
-            for wait in 256 4096; do
-              frozen=0; start=$(date +%s)
-              for i in $(seq 1 80); do
-                CUDAPORT_TRACE=1 perl -e 'alarm 60; exec @ARGV' ./warps_$wait > out.txt 2> trace.txt || { frozen=$((frozen + 1)); cat out.txt; grep -v exchange trace.txt; }
-                grep -o 'together ran.*' trace.txt | grep -o '[0-9.]* us' >> times_${load}_$wait.txt || true
-              done
-              echo "RESULT load=$load wait=$wait: $frozen of 80 failed in $(($(date +%s) - start)) s; middle time $(sort -n times_${load}_$wait.txt | sed -n 40p), longest $(sort -n times_${load}_$wait.txt | tail -1)"
+          cat > one.cu <<'E'
+          #include <cuda_runtime.h>
+          #include <cstdio>
+          #include <cstdlib>
+          struct Numbers { double sum[8]; unsigned long long total; float most; unsigned int around; };
+          __global__ void one_double(Numbers* n, int count) { const int i = blockIdx.x * 256 + threadIdx.x; if (i < count) atomicAdd(&n->sum[0], 0.25 * i); }
+          __global__ void seven_doubles(Numbers* n, int count) { const int i = blockIdx.x * 256 + threadIdx.x; if (i < count) atomicAdd(&n->sum[1 + i % 7], 1.0); }
+          __global__ void both_doubles(Numbers* n, int count) {
+              const int i = blockIdx.x * 256 + threadIdx.x;
+              if (i >= count) return;
+              atomicAdd(&n->sum[0], 0.25 * i);
+              atomicAdd(&n->sum[1 + i % 7], 1.0);
+          }
+          __global__ void inc(Numbers* n, int count) { const int i = blockIdx.x * 256 + threadIdx.x; if (i < count) atomicInc(&n->around, 9); }
+          __global__ void most(Numbers* n, int count) { const int i = blockIdx.x * 256 + threadIdx.x; if (i < count) atomicMax(&n->most, float(i * 7919 % count)); }
+          __global__ void whole(Numbers* n, int count) { const int i = blockIdx.x * 256 + threadIdx.x; if (i < count) atomicAdd(&n->total, 3000000000ull + i); }
+          int main(int, char** arguments) {
+              const int count = 100000, blocks = (count + 255) / 256;
+              Numbers* n;
+              cudaMalloc(&n, sizeof *n);
+              cudaMemset(n, 0, sizeof *n);
+              switch (std::atoi(arguments[1])) {
+                  case 0: one_double<<<blocks, 256>>>(n, count); break;
+                  case 1: seven_doubles<<<blocks, 256>>>(n, count); break;
+                  case 2: both_doubles<<<blocks, 256>>>(n, count); break;
+                  case 3: inc<<<blocks, 256>>>(n, count); break;
+                  case 4: most<<<blocks, 256>>>(n, count); break;
+                  case 5: whole<<<blocks, 256>>>(n, count); break;
+              }
+              return cudaDeviceSynchronize() != cudaSuccess;
+          }
+          E
+          ./cudaport one.cu -o one
+          for which in 0 1 2 3 4 5; do
+            frozen=0; start=$(date +%s); rm -f times.txt
+            for i in $(seq 1 200); do
+              CUDAPORT_TRACE=1 perl -e 'alarm 60; exec @ARGV' ./one $which 2> trace.txt || { frozen=$((frozen + 1)); grep -v 'ran on' trace.txt; }
+              grep -o '[0-9.]* us' trace.txt | tail -1 >> times.txt || true
             done
+            echo "RESULT $which: $frozen of 200 failed in $(($(date +%s) - start)) s; middle time $(sort -n times.txt | sed -n 100p), longest $(sort -n times.txt | tail -1)"
           done
-          touch stop
