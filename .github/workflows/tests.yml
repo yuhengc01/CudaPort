@@ -56,3 +56,73 @@ jobs:
         with:
           name: random
           path: benchmark/results/random*
+  freeze:  # Temporary: which kind of work freezes the GPU, and does it get slower and slower before that?
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Count
+        run: |
+          set +e
+          cat > freeze.cu <<'E'
+          #include <cuda_runtime.h>
+          #include <chrono>
+          #include <cstdio>
+          struct Sums { double sum[8]; unsigned long long total; float most; unsigned int around; };
+          #define I const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= count) return
+          __global__ void no_waiting(Sums* s, int count) {
+              I;
+              unsigned int value = i;
+              for (int k = 0; k < 6000; k++) value = value * 1664525 + 1013904223;
+              atomicAdd(&s->total, 3000000000ull + (value & 1));
+          }
+          __global__ void doubles(Sums* s, int count) { I; atomicAdd(s->sum, 0.25 * i); atomicAdd(&s->sum[1 + i % 7], 1.0); }
+          __global__ void loops(Sums* s, int count) { I; atomicMax(&s->most, float(i * 7919 % count)); atomicInc(&s->around, 9); }
+          __global__ void all(Sums* s, int count) {
+              I;
+              atomicAdd(s->sum, 0.25 * i);
+              atomicAdd(&s->sum[1 + i % 7], 1.0);
+              atomicAdd(&s->total, 3000000000ull + i);
+              atomicMax(&s->most, float(i * 7919 % count));
+              atomicInc(&s->around, 9);
+          }
+          int main() {
+              const int count = 100000;
+              const dim3 grid((count + 255) / 256);
+              const char* names[] = {"no_waiting", "doubles", "loops", "all"};
+              Sums* s;
+              cudaMalloc(&s, sizeof *s);
+              for (int turn = 0; turn < 40; turn++) {
+                  cudaMemset(s, 0, sizeof *s);
+                  cudaDeviceSynchronize();
+                  const auto start = std::chrono::steady_clock::now();
+                  if (turn % 4 == 0) no_waiting<<<grid, 256>>>(s, count);
+                  if (turn % 4 == 1) doubles<<<grid, 256>>>(s, count);
+                  if (turn % 4 == 2) loops<<<grid, 256>>>(s, count);
+                  if (turn % 4 == 3) all<<<grid, 256>>>(s, count);
+                  const cudaError_t error = cudaDeviceSynchronize();
+                  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                  std::printf("%s %s %d %.1f\n", error ? "FROZE" : "fine", names[turn % 4], turn, ms);
+                  if (error) return 1;
+              }
+          }
+          E
+          ./cudaport freeze.cu -o freeze && ./cudaport examples/vector_add.cu -o vector_add || exit 1
+          start=$(date +%s); gone=0
+          while [ $(($(date +%s) - start)) -lt 600 ] && [ $gone -lt 5 ]; do
+            if ./freeze > one.txt 2> error.txt; then gone=0; else
+              echo "after $(($(date +%s) - start)) s: $(tail -1 one.txt) | $(tail -1 error.txt)"
+              gone=$((gone + 1)); sleep 5; ./vector_add > /dev/null 2>&1 || echo "the GPU is still gone"
+            fi
+            cat one.txt >> all.txt
+          done
+          for name in no_waiting doubles loops all; do
+            grep " $name " all.txt | sort -k4 -n > sorted.txt; n=$(wc -l < sorted.txt)
+            echo "RESULT $name: $(grep -c FROZE sorted.txt) of $((n)) froze; middle $(sed -n "$((n / 2))p" sorted.txt | cut -d' ' -f4) ms; 1 in 100 above $(sed -n "$((n * 99 / 100))p" sorted.txt | cut -d' ' -f4); slowest fine ones $(grep fine sorted.txt | tail -5 | cut -d' ' -f4 | tr '\n' ' ')"
+          done
