@@ -32,6 +32,11 @@ Time per step for 20,736 particles on an Apple M4, average of the first 40 steps
 | DFSPH | 9.0 ms | 25 ms | 130 ms |
 | Position based | 25 ms | 102 ms | 544 ms |
 
+## How much works
+
+**[All benchmark results](BENCHMARKS.md)**: 578 real CUDA programs that other people wrote, with every failure
+listed, and 200 random programs whose answers are compared with the CPU's. The page shows how this changes over time.
+
 ## Try it
 
 You need an Apple Silicon Mac with macOS 15 or newer and Apple's Command Line
