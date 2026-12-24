@@ -73,6 +73,7 @@ Add `CUDAPORT_TRACE=1` before a program to see each kernel run on the GPU.
 - The basic functions of cuBLAS, such as `axpy`, `dot`, `gemv` and `gemm`, for `float` and `double`, and `gemm` for `half`
 - Thrust's `device_vector` and `host_vector`, and algorithms such as `transform`, `reduce`, `sort`,
   `copy_if` and both scans, with functions, functors and `__device__` lambdas such as `[=]`
+- CUB's `BlockReduce`, `BlockScan`, `WarpReduce`, `DeviceReduce` and `DeviceScan`
 - Memory that the CPU and GPU share (`cudaMallocManaged`, `cudaMallocHost`), linked lists included
 - Streams, events for timing, and CUDA's error reporting. Streams run in the order of the
   calls, not at the same time.
@@ -80,7 +81,7 @@ Add `CUDAPORT_TRACE=1` before a program to see each kernel run on the GPU.
 ## What does not work yet
 
 - Textures, kernels inside a class, `threadIdx` in constructors, operators and lambdas
-- Thrust's special iterators, CUB, cuFFT, OpenGL sharing, and cuBLAS functions other than the ones above
+- Thrust's special iterators, cuFFT, OpenGL sharing, and functions of cuBLAS and CUB other than the ones above
 
 Two differences that CudaPort cannot report: Apple GPUs ignore a kernel's access outside
 its memory, where NVIDIA's stop with an error, and math functions given an integer, like

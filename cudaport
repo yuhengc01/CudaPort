@@ -68,6 +68,7 @@ STD_NAMES = {"size_t", "ptrdiff_t", "min", "max", "abs", "isnan", "isinf", "isfi
 THREAD_WORDS = {"blockIdx", "blockDim", "threadIdx", "gridDim"}
 WARP_FUNCTIONS = {f"__shfl_{how}" for how in ("sync", "xor_sync", "up_sync", "down_sync", "xor", "up", "down")} | {
     "__shfl", "this_thread_block", "coalesced_threads"}
+CUB_METHODS = {"Reduce", "Sum", "ExclusiveSum", "InclusiveSum", "ExclusiveScan", "InclusiveScan"}  # In cub.metal.
 # Words of device code that Metal writes differently.
 METAL_WORDS = {"__shared__": "threadgroup", "__global__": "", "__device__": "", "__host__": "", "__restrict__": "",
                "__restrict": "", "__forceinline__": "inline", "__inline__": "inline", "__noinline__": "",
@@ -861,8 +862,9 @@ class Context:
     Functions that need any of it, or call one that does, get it as an extra first argument.
     """
 
-    def __init__(self, items, needed, types):
+    def __init__(self, items, needed, types, cub):
         self.types = types
+        self.cub = CUB_METHODS if cub else set()
         self.variables, self.shared, self.functions = {}, {}, set()
         for item in items:
             if item.kind == "device variable":
@@ -875,7 +877,8 @@ class Context:
         own = [(items[i], items[i].tokens[name].text, items[i].tokens[start:end] if end else [])  # Some are defined elsewhere.
                for i in needed if items[i].kind == "type"
                for name, _, _, start, end in methods(items[i].tokens, items[i].type_names)]
-        self.uses = {}
+        special |= self.cub - {name for _, name, _ in users + own}
+        self.uses = {name: {"cub"} for name in self.cub}
         for item, name, tokens in users + own:
             words = words_in(tokens) - {"extern" if item.solid[0].text == "extern" else ""}
             self.uses[name] = self.uses.get(name, set()) | words
@@ -886,7 +889,8 @@ class Context:
             self.functions |= found & ({name for item, name, _ in users if item.kind == "function"} | {name for _, name, _ in own})
         self.methods = self.functions & {name for _, name, _ in own}
         self.functions |= WARP_FUNCTIONS
-        self.pools = []  # (who needs it, its size) for each __shared__ variable that functions use.
+        # (who needs it, its size) for each __shared__ variable that functions use. CUB's is the first.
+        self.pools = [("cub", "512")] if cub else []
         self.pool_of = {}  # The number of the first one that a declaration makes; or a variable's own.
         for item, name, tokens in users + own:
             for i, t in enumerate(tokens):
@@ -900,6 +904,8 @@ class Context:
 
     def size_for_any_type(self, item, base, name, sizes):
         """How much memory a function's variable needs at most, because the kernel cannot know a template's types."""
+        if self.cub and base[-1].text == "TempStorage":
+            return f"sizeof(char{to_metal(spaced(sizes), self.types)})"
         numbers = {metal_name(t.text) for t in item.about.template if t.kind == "word"} - item.types - BUILTIN_TYPES
         if numbers & {metal_name(t.text) for t in sizes + base}:
             raise Refused(name, f"the size of the __shared__ variable {name.text} depends on a template's number, which is "
@@ -945,7 +951,8 @@ class Context:
                 continue
             out.append(t)
             i += 1
-            if t.text in self.functions and (before not in (".", "->") or t.text in self.methods) and after < len(tokens):
+            called = t.text in (self.methods | self.cub if before in (".", "->") else self.functions)
+            if called and after < len(tokens):
                 if tokens[after].text == "<":
                     end = closing(tokens, after, ("<", ">"))
                     out += tokens[i:end + 1]
@@ -1410,7 +1417,8 @@ def translate(path, folders, defines):
         define = re.match(r"#\s*define\s+(\w+)[ \t]+([\w \t]+?)\s*(//.*|/\*.*)?$", macro)  # Such as '#define REAL float'.
         if define and {metal_name(word) for word in define.group(2).split()} <= types | QUALIFIERS:
             types.add(define.group(1))
-    context = Context(items, needed, types)
+    cub = any(name.startswith("cub/") for name in included)
+    context = Context(items, needed, types, cub)
     names = {}  # Each kernel's name in the Metal code, which is not always its own: namespaces can have the same ones.
     for i, kernel in kernels.items():
         if kernel.body is not None:
@@ -1433,6 +1441,7 @@ def translate(path, folders, defines):
     metal += [f"#define {metal_name(d).replace('=', ' ', 1) if '=' in d else d + ' 1'}\n" for d in defines]
     metal += [(RUNTIME / name).read_text() for name in ("half_functions.h", "half.metal") if halves]
     metal += [(RUNTIME / "cooperative_groups.metal").read_text()] if "cooperative_groups.h" in included else []
+    metal += [(RUNTIME / "cub.metal").read_text()] if cub else []
     if context.pools:
         metal.insert(0, f"#define CUDAPORT_POOLS {len(context.pools)}\n")
     own_spaces = {t.text for item in items if item.kind == "open" for t in item.solid[1:] if t.kind == "word"}
