@@ -1,10 +1,12 @@
 #pragma once
 // CudaPort's version of the CUDA runtime API, written from NVIDIA's public documentation.
+#include <sys/types.h>
 #include <cstddef>
 #include "vector_types.h"
 #ifdef __CUDACC__  // nvcc gives .cu files these without asking.
 #include <cstdio>
 #include "host_math.h"
+typedef unsigned long ulong;  // Linux has uint, ushort and ulong; macOS only has the first two.
 #endif
 
 #define __host__
@@ -13,22 +15,29 @@
 #define __align__(bytes) __attribute__((aligned(bytes)))
 #define __forceinline__ inline __attribute__((always_inline))
 
-enum cudaError_t {
+enum cudaError {
     cudaSuccess = 0,
     cudaErrorInvalidValue = 1,
     cudaErrorMemoryAllocation = 2,
+    cudaErrorInitializationError = 3,
     cudaErrorInvalidConfiguration = 9,
     cudaErrorInvalidSymbol = 13,
     cudaErrorInvalidMemcpyDirection = 21,
     cudaErrorNoDevice = 100,
     cudaErrorInvalidDevice = 101,
     cudaErrorInvalidKernelImage = 200,
+    cudaErrorPeerAccessUnsupported = 217,
     cudaErrorInvalidResourceHandle = 400,
     cudaErrorNotReady = 600,
+    cudaErrorIllegalAddress = 700,
+    cudaErrorLaunchOutOfResources = 701,
+    cudaErrorLaunchTimeout = 702,
+    cudaErrorAssert = 710,
     cudaErrorLaunchFailure = 719,
     cudaErrorNotSupported = 801,
     cudaErrorUnknown = 999,
 };
+typedef enum cudaError cudaError_t;
 
 enum cudaMemcpyKind {
     cudaMemcpyHostToHost = 0,
@@ -55,6 +64,10 @@ cudaError_t cudaStreamCreateWithPriority(cudaStream_t* stream, unsigned int flag
 cudaError_t cudaStreamDestroy(cudaStream_t stream);
 cudaError_t cudaStreamSynchronize(cudaStream_t stream);
 cudaError_t cudaStreamQuery(cudaStream_t stream);
+inline cudaError_t cudaDeviceGetStreamPriorityRange(int* least, int* greatest) {  // All streams are equal.
+    *least = *greatest = 0;
+    return cudaSuccess;
+}
 
 // Device pointers are GPU addresses: as on NVIDIA hardware, the CPU must not dereference them.
 cudaError_t cudaMalloc(void** pointer, size_t size);
@@ -109,6 +122,25 @@ inline cudaError_t cudaHostGetDevicePointer(void** pointer, void* host, unsigned
 // Hints about where memory is used. A Mac has only one memory, so there is nothing to do.
 inline cudaError_t cudaMemAdvise(const void*, size_t, cudaMemoryAdvise, int) { return cudaSuccess; }
 inline cudaError_t cudaMemPrefetchAsync(const void*, size_t, int, cudaStream_t = nullptr) { return cudaSuccess; }
+enum cudaMemLocationType { cudaMemLocationTypeInvalid = 0, cudaMemLocationTypeDevice = 1, cudaMemLocationTypeHost = 2 };
+struct cudaMemLocation {
+    cudaMemLocationType type;
+    int id;
+};
+inline cudaError_t cudaMemAdvise(const void*, size_t, cudaMemoryAdvise, cudaMemLocation) { return cudaSuccess; }
+inline cudaError_t cudaMemPrefetchAsync(const void*, size_t, cudaMemLocation, unsigned int, cudaStream_t = nullptr) {
+    return cudaSuccess;
+}
+// Registering makes copies faster on other computers. Only mapping, which gives kernels the memory itself, cannot be done.
+#define cudaHostRegisterDefault 0
+#define cudaHostRegisterPortable 1
+#define cudaHostRegisterMapped 2
+#define cudaHostRegisterIoMemory 4
+#define cudaHostRegisterReadOnly 8
+inline cudaError_t cudaHostRegister(void*, size_t, unsigned int flags) {
+    return flags & cudaHostRegisterMapped ? cudaErrorNotSupported : cudaSuccess;
+}
+inline cudaError_t cudaHostUnregister(void*) { return cudaSuccess; }
 cudaError_t cudaDeviceSynchronize();
 cudaError_t cudaDeviceReset();  // Frees all memory.
 inline cudaError_t cudaThreadSynchronize() { return cudaDeviceSynchronize(); }
@@ -143,6 +175,7 @@ enum cudaDeviceAttr {  // The common ones, with CUDA's numbers.
     cudaDevAttrMultiProcessorCount = 16,
     cudaDevAttrIntegrated = 18,
     cudaDevAttrCanMapHostMemory = 19,
+    cudaDevAttrComputeMode = 20,
     cudaDevAttrMemoryClockRate = 36,
     cudaDevAttrMaxThreadsPerMultiProcessor = 39,
     cudaDevAttrUnifiedAddressing = 41,
@@ -168,6 +201,16 @@ template <typename Kernel>
 cudaError_t cudaFuncSetAttribute(Kernel, cudaFuncAttribute, int) {  // Launches check the real limits.
     return cudaSuccess;
 }
+// Metal manages its caches by itself.
+enum cudaFuncCache { cudaFuncCachePreferNone = 0, cudaFuncCachePreferShared = 1, cudaFuncCachePreferL1 = 2, cudaFuncCachePreferEqual = 3 };
+template <typename Kernel> cudaError_t cudaFuncSetCacheConfig(Kernel, cudaFuncCache) { return cudaSuccess; }
+inline cudaError_t cudaDeviceSetCacheConfig(cudaFuncCache) { return cudaSuccess; }
+inline cudaError_t cudaDeviceCanAccessPeer(int* can, int, int) {  // There is no second GPU.
+    *can = 0;
+    return cudaSuccess;
+}
+inline cudaError_t cudaDeviceEnablePeerAccess(int, unsigned int) { return cudaErrorPeerAccessUnsupported; }
+inline cudaError_t cudaDeviceDisablePeerAccess(int) { return cudaErrorPeerAccessUnsupported; }
 
 // Events measure time between two points in a program.
 typedef struct CUevent_st* cudaEvent_t;

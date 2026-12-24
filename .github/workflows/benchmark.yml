@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-# It takes long, so a commit has to ask for it with [benchmark] in its message.
+# It takes long, so a commit has to ask for it with [benchmark] in its message, or with [builds] to only build the programs.
 jobs:
   random:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[benchmark]')
@@ -25,7 +25,7 @@ jobs:
             benchmark/results/*.json
             benchmark/results/random/*.cu
   real:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[benchmark]')
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[benchmark]') || contains(github.event.head_commit.message, '[builds]')
     strategy:
       fail-fast: false
       matrix:
@@ -37,7 +37,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and run real programs
-        run: benchmark/run.py real --part ${{ matrix.part }}/4 --jobs 3 --memory 3000 --seconds 20
+        run: benchmark/run.py real --part ${{ matrix.part }}/4 --jobs 3 --memory 3000 --seconds ${{ contains(github.event.head_commit.message, '[builds]') && '0' || '45' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

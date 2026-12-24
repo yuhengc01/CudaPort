@@ -32,12 +32,17 @@ template <typename P> struct pointee;
 #define CUDAPORT_POINTER(memory) \
     template <typename T> struct pointee<memory T*> { typedef T type; }; \
     template <typename T> struct pointee<memory const T*> { typedef T type; }; \
-    template <typename T> inline memory T* pointer(memory T* p) { return p; }
+    template <typename T> struct pointee<memory volatile T*> { typedef T type; }; \
+    template <typename T> struct pointee<memory const volatile T*> { typedef T type; }; \
+    template <typename T> inline memory T* pointer(memory T* p) { return p; } \
+    template <typename T, typename U> inline memory T* pointer_cast(memory U* p) { return (memory T*)p; }
 CUDAPORT_POINTER(device)
 CUDAPORT_POINTER(thread)
 CUDAPORT_POINTER(threadgroup)
 template <typename T> struct pointee<constant T*> { typedef T type; };
 template <typename T> inline constant T* pointer(constant T* p) { return p; }
+template <typename T, typename U> inline constant T* pointer_cast(constant U* p) { return (constant T*)p; }
+template <typename T, typename U> inline device T* pointer_cast(U address) { return (device T*)address; }
 
 // row_of<T, 3, 4>::type is T[3][4], and cudaport_rows points to such arrays.
 template <typename T, int... Sizes> struct row_of { typedef T type; };
@@ -113,6 +118,23 @@ CUDAPORT_VECTOR(float, float, 8, 16)
 #define float3 cuda_float3
 #define float4 cuda_float4
 
+// Metal has types with these names that programs cannot use, so they are free for the programs' own.
+#define int8 cuda_int8
+#define int16 cuda_int16
+#define uint8 cuda_uint8
+#define uint16 cuda_uint16
+#define float8 cuda_float8
+#define float16 cuda_float16
+
+typedef long clock_t;
+#define intptr_t long
+#define uintptr_t ulong
+#define INT64_C(x) x##l
+#define UINT64_C(x) x##ul
+#define LLONG_MAX LONG_MAX
+#define LLONG_MIN LONG_MIN
+#define ULLONG_MAX ULONG_MAX
+
 struct cudaport_context {  // What a kernel knows; functions get it if they need it.
     uint3 block, grid, thread_, threads;
     uint lane;                  // Number in the warp. Metal's simdgroups have 32 threads too, in the same order.
@@ -129,6 +151,9 @@ using metal::isinf;
 using metal::isnan;
 using metal::max;
 using metal::min;
+template <typename T> inline void swap(thread T& a, thread T& b) { const T old = a; a = b; b = old; }
+template <typename T> inline void swap(device T& a, device T& b) { const T old = a; a = b; b = old; }
+template <typename T> inline void swap(threadgroup T& a, threadgroup T& b) { const T old = a; a = b; b = old; }
 
 #define CUDAPORT_MATH1(name) \
     inline float name(float x) { return metal::name(x); } \
@@ -381,12 +406,15 @@ CUDAPORT_MORE_ATOMICS(device)
 CUDAPORT_MORE_ATOMICS(threadgroup)
 CUDAPORT_UNTIL_UNCHANGED(threadgroup, float, atomicAdd, old + value)
 // 64 bits in two halves: the sum is right once all threads are done, but the old value is not known.
-inline void atomicAdd(device ulong* p, ulong value) {
-    const uint low = uint(value), old = atomicAdd((device uint*)p, low);
-    atomicAdd((device uint*)p + 1, uint(value >> 32) + uint(old + low < old));
-}
-inline void atomicAdd(device long* p, long value) { atomicAdd((device ulong*)p, ulong(value)); }
-inline void atomicSub(device ulong* p, ulong value) { atomicAdd(p, 0 - value); }
+#define CUDAPORT_LONG_ATOMICS(memory) \
+    inline void atomicAdd(memory ulong* p, ulong value) { \
+        const uint low = uint(value), old = atomicAdd((memory uint*)p, low); \
+        atomicAdd((memory uint*)p + 1, uint(value >> 32) + uint(old + low < old)); \
+    } \
+    inline void atomicAdd(memory long* p, long value) { atomicAdd((memory ulong*)p, ulong(value)); } \
+    inline void atomicSub(memory ulong* p, ulong value) { atomicAdd(p, 0 - value); }
+CUDAPORT_LONG_ATOMICS(device)
+CUDAPORT_LONG_ATOMICS(threadgroup)
 
 // The functions that Thrust programs pass to algorithms.
 namespace thrust {

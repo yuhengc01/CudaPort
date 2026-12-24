@@ -26,7 +26,7 @@ refuse() {  # refuse <case> <expected message> <device code>
 
 for program in examples/*.cu tests/*.cu; do few; run "$(basename "$program" .cu)" "$program" & done
 few; run several_files tests/several_files/*.c* -I tests/several_files/headers -DSCALE=7 &
-few; refuse capture_all "must name each variable" 'int main2(int a) { auto f = [=] __device__(int x) { return x + a; }; return 0; }' &
+few; refuse capture_reference "can only capture with [=]" 'int main2(int a) { auto f = [&] __device__(int x) { return x + a; }; return 0; }' &
 few; refuse wrong_pointer "points to the wrong type" \
     '__device__ int f(int* p) { return *p; } __global__ void k(float* x) { x[0] = f((int*)x) + f(x); }' &
 few; refuse long_double "long double is not supported" '__global__ void k(float* x) { x[0] = 0.1L; }' &

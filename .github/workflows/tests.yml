@@ -40,6 +40,8 @@ jobs:
           persist-credentials: false
       - name: Compare the GPU with the CPU in some random programs
         run: benchmark/run.py random --count 15 --jobs 3 --memory 3000
+      - name: Look at a program that failed before
+        run: benchmark/run.py random --count 1 --seed 21 --out once --memory 3000 || cat once/*.json
       - name: Make sure that the comparison notices small mistakes
         run: |
           cp -R . ../broken && cd ../broken && rm -rf benchmark/results

@@ -43,6 +43,7 @@ struct State {
     id<MTLCommandBuffer> open;
     id<MTLComputeCommandEncoder> encoder;
     int open_steps = 0;
+    bool slow = false;  // Whether kernels take long. macOS stops a command buffer after some seconds, so then each gets its own.
     std::vector<id<MTLCommandBuffer>> submitted;
     id<MTLSharedEvent> order = [device newSharedEvent];
     uint64_t submissions = 0;
@@ -72,7 +73,11 @@ cudaError_t report(cudaError_t error) {
     return error;
 }
 
-bool completed(id<MTLCommandBuffer> commands) { return commands.status == MTLCommandBufferStatusCompleted; }
+bool completed(id<MTLCommandBuffer> commands) {
+    if (commands.status != MTLCommandBufferStatusCompleted) return false;
+    state().slow = commands.GPUEndTime - commands.GPUStartTime > 0.05;
+    return true;
+}
 
 void submit() {
     State& s = state();
@@ -112,6 +117,11 @@ cudaError_t finish() {
 }
 
 bool busy() { return state().open || !state().submitted.empty(); }
+
+cudaError_t no_device() {
+    static const int told = std::fprintf(stderr, "cudaport: no Metal device is available\n");
+    return told ? cudaErrorNoDevice : cudaErrorUnknown;
+}
 
 // CPU view of `size` bytes at a GPU address, or null unless they lie inside one allocation.
 char* host_view(const void* pointer, size_t size) {
@@ -211,7 +221,7 @@ bool variable_addresses(const cudaport::Module& module, std::vector<void*>& addr
 cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, size_t count) {
     @autoreleasepool {
         State& s = state();
-        if (!s.device) return cudaErrorNoDevice;
+        if (!s.device) return no_device();
         std::vector<void*> variables;
         if (!variable_addresses(module, variables)) return cudaErrorMemoryAllocation;
         std::vector<id<MTLComputePipelineState>> pipelines;
@@ -252,7 +262,7 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
             [s.encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];  // The next step sees what this one wrote.
         }
         // Start now if the GPU has nothing to do; otherwise collect more, which is faster.
-        if ((s.open_steps += count) >= 16 || s.submitted.empty()) submit();
+        if ((s.open_steps += count) >= 16 || s.submitted.empty() || s.slow) submit();
         if (!s.trace) return cudaSuccess;
 
         const id<MTLCommandBuffer> commands = s.submitted.back();
@@ -286,7 +296,7 @@ static cudaError_t give_memory(void** pointer, size_t size, bool shared) {
     if (!pointer) return report(cudaErrorInvalidValue);
     *pointer = nullptr;
     if (size == 0) return cudaSuccess;
-    if (!state().device) return report(cudaErrorNoDevice);
+    if (!state().device) return report(no_device());
     std::lock_guard<std::mutex> hold(state().lock);
     *pointer = allocate(size, shared);
     return *pointer ? cudaSuccess : report(cudaErrorMemoryAllocation);
@@ -532,7 +542,9 @@ const char* cudaGetErrorName(cudaError_t error) {
         NAME(cudaSuccess) NAME(cudaErrorInvalidValue) NAME(cudaErrorMemoryAllocation) NAME(cudaErrorInvalidConfiguration)
         NAME(cudaErrorInvalidSymbol) NAME(cudaErrorInvalidMemcpyDirection) NAME(cudaErrorNoDevice)
         NAME(cudaErrorInvalidDevice) NAME(cudaErrorInvalidKernelImage) NAME(cudaErrorInvalidResourceHandle)
-        NAME(cudaErrorNotReady) NAME(cudaErrorLaunchFailure) NAME(cudaErrorNotSupported) NAME(cudaErrorUnknown)
+        NAME(cudaErrorNotReady) NAME(cudaErrorLaunchFailure) NAME(cudaErrorInitializationError)
+        NAME(cudaErrorPeerAccessUnsupported) NAME(cudaErrorIllegalAddress) NAME(cudaErrorLaunchOutOfResources)
+        NAME(cudaErrorLaunchTimeout) NAME(cudaErrorAssert) NAME(cudaErrorNotSupported) NAME(cudaErrorUnknown)
 #undef NAME
     }
     return "unrecognized error code";
@@ -554,6 +566,12 @@ const char* cudaGetErrorString(cudaError_t error) {
         case cudaErrorInvalidKernelImage: return "device kernel image is invalid";
         case cudaErrorInvalidResourceHandle: return "invalid resource handle";
         case cudaErrorLaunchFailure: return "unspecified launch failure";
+        case cudaErrorInitializationError: return "initialization error";
+        case cudaErrorPeerAccessUnsupported: return "peer access is not supported between these two devices";
+        case cudaErrorIllegalAddress: return "an illegal memory access was encountered";
+        case cudaErrorLaunchOutOfResources: return "launch out of resources";
+        case cudaErrorLaunchTimeout: return "the launch timed out and was terminated";
+        case cudaErrorAssert: return "device-side assert triggered";
     }
     return "unrecognized error code";
 }

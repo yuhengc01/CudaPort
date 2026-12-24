@@ -52,9 +52,12 @@ MEANINGS = {
     "WRONG": "Said that something is wrong",
     "crashed": "Crashed or stopped with an error",
     "GPU error": "The GPU reported an error",
+    "no GPU": "Could not be tested: the GPU of that Mac had crashed",
+    "shared": "Could not be tested: virtual Macs cannot share memory between CPU and GPU",
     "too slow": "Stopped for taking too long",
     "too big": "Stopped for using too much memory",
     "needs a file": "Needs a data file that is not included",
+    "builds": "Builds, but was not run",
     "no build": "Does not build yet",
 }
 
@@ -116,25 +119,30 @@ class Runner:
             return stopped or process.returncode, log.read(3_000_000).decode(errors="replace")
 
     def build(self, name, folder, arguments):
-        """Returns the program, or None and why it does not build."""
+        """Returns the program, or None, and why it does not build: in short, and all errors."""
         program = self.out / "programs" / name
         program.parent.mkdir(exist_ok=True)
         code, log = self.run([sys.executable, TOOL, *arguments, "-w", "-ferror-limit=3", "-o", program], folder, 120)
         if code == 0:
-            return program, ""
+            return program, "", ""
         first = next((line for line in log.splitlines() if "error:" in line), log.strip()[-200:] or str(code))
-        return None, re.sub(r"^.*?error: ", "", first)[:160]
+        errors = "\n".join(line for line in log.splitlines() if re.search(r"error|cudaport:|undefined|symbol", line, re.I))
+        return None, re.sub(r"^.*?error: ", "", first)[:160], errors[:1500]
 
 
 def judge(code, log):
     """One of the MEANINGS for a program that ran."""
+    if "cudaport: no Metal device" in log:
+        return "no GPU"
+    if "so memory that both share is not available" in log:
+        return "shared"
     if re.search(r"^cudaport: .*(error|fail)", log, re.I | re.M):
         return "GPU error"
     if code in ("too big", "too slow"):
         return code
     if re.search(r"^\W*pass(ed)?\W*$", log, re.I | re.M) and code == 0:
         return "right"
-    if re.search(r"(cannot|can't|could ?n[o']t|fail(ed)? to|not able to|unable to|error).{0,25}(open|load|read|stat|find)|no such file|file error", log, re.I):
+    if re.search(r"(cannot|can't|could ?n[o']t|fail(ed)? to|not able to|unable to|error).{0,25}(open|load|read|stat|find)|(not|n't) (be |been )?(opened|found|exist)|no such file|file error|filesystem::exists", log, re.I):
         return "needs a file"
     if re.search(r"\bfail(ed|ure)?\b|\bmismatch|\bincorrect\b|\bwrong\b|\bERROR:|\bnan\b", log, re.I):
         return "WRONG"
@@ -194,20 +202,24 @@ def real(runner, options):
         try:
             about = describe(folder)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-            return folder, None, None, f"cannot read its Makefile: {type(error).__name__}"
+            return folder, None, None, f"cannot read its Makefile: {type(error).__name__}", ""
         if not about["sources"]:
-            return folder, None, None, "cannot read its Makefile"
+            return folder, None, None, "cannot read its Makefile", ""
         arguments = [*about["sources"], *(f"{kind}{value}" for kind in ("-I", "-D") for value in about[kind])]
         return folder, about, *runner.build(folder.name, folder, [a for a in arguments if a not in ("-I", "-D")])
 
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
-        for folder, about, program, why in pool.map(build, folders):
+        for folder, about, program, why, errors in pool.map(build, folders):
             if program:
+                if not options.seconds:
+                    yield folder.name[:-5], {"result": "builds"}
+                    program.unlink()
+                    continue
                 code, log = runner.run([program, *about["run"][1:]], folder, options.seconds)
                 yield folder.name[:-5], {"result": judge(code, log), "code": code, "output": log[:1500] + log[1500:][-1500:]}
                 program.unlink()
             else:
-                yield folder.name[:-5], {"result": "no build", "why": why}
+                yield folder.name[:-5], {"result": "no build", "why": why, "output": errors}
 
 
 # Random programs ---------------------------------------------------------------------------------
@@ -223,9 +235,9 @@ def random_programs(runner, options):
         return seed, source, *runner.build(f"random-{seed}", folder, [source])
 
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
-        for seed, source, program, why in pool.map(build, range(options.seed, options.seed + options.count)):
+        for seed, source, program, why, errors in pool.map(build, range(options.seed, options.seed + options.count)):
             if not program:
-                yield f"random {seed}", {"result": "no build", "why": why}
+                yield f"random {seed}", {"result": "no build", "why": why, "output": errors}
                 continue
             code, log = runner.run([program], folder, options.seconds)
             right = code == 0 and re.search(r"^random: .* 0 wrong", log, re.M)
@@ -262,7 +274,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1, help="number of the first random program")
     parser.add_argument("--part", default="1/1")
     parser.add_argument("--memory", type=int, default=1000, help="megabytes for each program and compiler")
-    parser.add_argument("--seconds", type=int, default=15, help="for each program")
+    parser.add_argument("--seconds", type=int, default=15, help="for each program; with 0 they are only built")
     parser.add_argument("--jobs", type=int, default=1, help="programs to build at the same time")
     parser.add_argument("--out", type=pathlib.Path, default=HERE / "results")
     parser.add_argument("--programs", type=pathlib.Path, default=HERE / "hecbench", help="where HeCBench is, or will be")

@@ -8,6 +8,7 @@ Anything that cannot be translated faithfully is refused with a line number, nev
 import argparse
 import concurrent.futures
 import itertools
+import math
 import os
 import pathlib
 import re
@@ -41,10 +42,27 @@ VECTOR_TYPES = {f"{base}{n}" for base in "char uchar short ushort int uint long 
                 for n in (1, 2, 3, 4)}
 BUILTIN_TYPES = VECTOR_TYPES | set(
     "void bool char short int long float unsigned signed size_t int8_t uint8_t int16_t uint16_t "
-    "int32_t uint32_t int64_t uint64_t uchar ushort uint ulong double double_cuda".split())
+    "int32_t uint32_t int64_t uint64_t uchar ushort uint ulong double double_cuda clock_t ptrdiff_t intptr_t uintptr_t".split())
 TYPE_WORDS = {"struct", "class", "union", "enum", "typedef"}
 HOST_ONLY = {"std", "virtual", "FILE", "new", "delete", "__global__"}  # Signs that a type is not for the GPU.
 ATTRIBUTES = {"alignas", "__align__", "__attribute__", "__launch_bounds__"}
+MARKS = {"__host__", "__device__", "__global__", "__shared__", "__constant__", "__managed__", "__forceinline__",
+         "__inline__", "__noinline__", "inline", "static", "constexpr"}
+QUALIFIERS = {"const", "volatile"}
+# Numbers that math.h and float.h give as doubles.
+DOUBLE_NAMES = {"M_E": 2.718281828459045, "M_LOG2E": 1.4426950408889634, "M_LOG10E": 0.4342944819032518,
+                "M_LN2": 0.6931471805599453, "M_LN10": 2.302585092994046, "M_PI": 3.141592653589793,
+                "M_PI_2": 1.5707963267948966, "M_PI_4": 0.7853981633974483, "M_1_PI": 0.3183098861837907,
+                "M_2_PI": 0.6366197723675814, "M_2_SQRTPI": 1.1283791670955126, "M_SQRT2": 1.4142135623730951,
+                "M_SQRT1_2": 0.7071067811865476, "DBL_MAX": 1.7976931348623157e308, "DBL_MIN": 2.2250738585072014e-308,
+                "DBL_EPSILON": 2.220446049250313e-16}
+# What device code uses from std and what does not need its name; the rest is in Metal's own namespace.
+STD_NAMES = {"size_t", "ptrdiff_t", "min", "max", "abs", "swap", "isnan", "isinf", "isfinite", "signbit"} | {
+    f"{sign}int{bits}_t" for sign in ("", "u") for bits in (8, 16, 32, 64)} | {
+    name + single for single in ("", "f") for name in (
+        "acos acosh asin asinh atan atan2 atanh cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax "
+        "fmin fmod frexp hypot ldexp log log10 log1p log2 lrint lround modf nearbyint pow rint round sin sinh sqrt tan tanh "
+        "trunc").split()}
 THREAD_WORDS = {"blockIdx", "blockDim", "threadIdx", "gridDim"}
 WARP_FUNCTIONS = {f"__shfl_{how}" for how in ("sync", "xor_sync", "up_sync", "down_sync", "xor", "up", "down")} | {"__shfl"}
 # Words of device code that Metal writes differently.
@@ -183,6 +201,8 @@ class Item:
         self.about = signature(tokens)
         self.front = [t.text for t in self.about.front]
         self.name = self.kind = None
+        self.type_names = []
+        self.names = []  # A type can have several, and an enum also gives names to its values.
         if not self.solid:
             self.kind = "blank"
         elif self.solid[0].kind == "directive":
@@ -198,6 +218,7 @@ class Item:
             self.kind = "kernel"
         else:
             self.kind, self.name = self.classify()
+        self.names = self.names or ([self.name] if self.name else [])
         self.types = {metal_name(t.text) for t in self.about.template if t.kind == "word"} - {
             "template", "typename", "class"}
 
@@ -211,17 +232,49 @@ class Item:
             if self.about.opener == "(" and "__constant__" not in front:
                 return "function", "operator" if "operator" in front else front[-1]
             return "device variable", variable
+        if "constexpr" in front and self.about.opener == "(":  # Kernels can call these, too.
+            if self.solid[-1].text == "}":
+                return "function", "operator" if "operator" in front else front[-1]
+            first = self.solid[next(i for i, t in enumerate(self.solid) if t.text == "(") + 1].text
+            return ("host", None) if first in BUILTIN_TYPES | QUALIFIERS | {")"} else ("constant", variable)
         if "__shared__" in front:
             return "shared variable", variable
-        if front[0] in ("struct", "class", "union", "enum") and len(front) > 1 and self.about.opener == "{":
-            return "type", front[2] if front[1] in ("class", "struct") and len(front) > 2 else front[1]
-        if front[0] == "typedef":
-            return "type", self.solid[-2].text
+        if front[0] in TYPE_WORDS and not (front[0] == "typedef" and self.about.opener == "("):
+            self.names = self.names_of_type()
+            if self.names:
+                return "type", self.names[0]
         if front[0] == "using" and self.about.opener == "=":
+            self.type_names = [front[1]]
             return "type", front[1]
         if ("const" in front or "constexpr" in front) and self.about.opener == "=":
             return "constant", variable
         return "host", None
+
+    def names_of_type(self):
+        """A and B for 'typedef struct A { ... } B;', E for 'typedef float E[3];', F, G and H for 'enum F { G, H };'."""
+        front, names, values, rest = self.front, [], [], self.solid[:-1]
+        typedef = front[0] == "typedef"
+        front = front[typedef:]
+        if self.about.opener == "{":
+            opening = next(i for i, t in enumerate(self.solid) if t.text == "{")
+            end = closing(self.solid, opening)
+            rest = self.solid[end + 1:-1]
+            tag = front[2:3] if front[1:2] in (["class"], ["struct"]) else front[1:2]
+            names += [t for t in tag if t != ":"]
+            if front[0] == "enum":
+                values = [solid(g)[0].text for g in split_commas(self.solid[opening + 1:end])]
+        elif not typedef:
+            return []
+        for group in split_commas(rest) if typedef else []:
+            while group and group[-1].text in ("]", ")"):  # An array's size, or __attribute__((...)).
+                last, depth = len(group), 0
+                while last and (depth or last == len(group)):
+                    last -= 1
+                    depth += (group[last].text in ("]", ")")) - (group[last].text in ("[", "("))
+                group = group[:last - (last > 0 and group[last - 1].text in ATTRIBUTES)]
+            names += [t.text for t in group[-1:] if t.kind == "word"]
+        self.type_names = names
+        return list(dict.fromkeys(names + values))
 
     def is_functor(self):
         words = [t.text for t in self.solid]
@@ -229,11 +282,23 @@ class Item:
             words[i:i + 3] == ["operator", "(", ")"] for i in range(len(words)))
 
 
+def separate_variables(item):
+    """[item], or one item for each variable of '__device__ int a, b;'."""
+    if item.kind != "device variable" or "," not in item.front:
+        return [item]
+    first, *others = split_commas(item.solid[:-1])
+    name = [t.text for t in first].index(Item(first + item.solid[-1:]).name)
+    while first[name - 1].text == "*":
+        name -= 1
+    return [Item(spaced(first + item.solid[-1:]))] + [Item(spaced(first[:name] + o + item.solid[-1:])) for o in others]
+
+
 class Reader:
     """Reads a file and, in place of each #include, the project's own headers."""
 
     def __init__(self, folders):
         self.folders, self.included, self.guards = folders, set(), {}
+        self.marks = {}  # Macros that only stand for words such as __host__ __device__.
 
     def find(self, directive, folder):
         match = re.match(r'#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', directive)
@@ -266,8 +331,13 @@ class Reader:
         result = []
         for item in items:
             if item.kind != "directive":
-                result.append(item)
+                result += separate_variables(self.without_marks(item))
                 continue
+            define = re.match(r"#\s*define\s+(\w+)[ \t]+([\w \t]+?)\s*(//.*)?$", item.directive)
+            if define:
+                words = [w for word in define.group(2).split() for w in self.marks.get(word, [word])]
+                if set(words) <= MARKS and any(w.startswith("__") for w in words):
+                    self.marks[define.group(1)] = words
             word = re.match(r"#\s*(\w*)", item.directive).group(1)
             conditional += word in ("if", "ifdef", "ifndef")
             conditional -= word == "endif"
@@ -280,6 +350,24 @@ class Reader:
             name = self.guards.setdefault(identity, f"CUDAPORT_ONCE_{len(self.guards)}")
             result = [self.line(f"#ifndef {name}"), self.line(f"#define {name}"), *result, self.line("#endif")]
         return result
+
+    def without_marks(self, item):
+        """The item without such macros, and with std::size_t written as size_t."""
+        if not any(t.text in self.marks or t.text == "std" for t in item.tokens):
+            return item
+        tokens, skip = [], 0
+        for i, t in enumerate(item.tokens):
+            if t.text == "std" and re.match(r"std::(u?int\d+|size|ptrdiff)_t$", text(item.tokens[i:i + 4])) and \
+                    not (item.kind == "host" and item.front[:1] == ["using"]):
+                skip = 3
+            if skip:
+                skip -= 1
+                continue
+            for word in self.marks.get(t.text, []):
+                tokens += [t._replace(text=word), t._replace(kind="space", text=" ")]
+            if t.text not in self.marks:
+                tokens.append(t)
+        return Item(tokens)
 
     @staticmethod
     def line(directive):
@@ -311,6 +399,8 @@ def is_double(token):
 
 
 def number_value(number):
+    if number in DOUBLE_NAMES:
+        return DOUBLE_NAMES[number]
     return float.fromhex(number) if number.lower().startswith("0x") else float(number.replace("'", ""))
 
 
@@ -327,12 +417,31 @@ def to_metal(tokens, types, in_function=False):
     """Rewrite device code as Metal, where every pointer must name the memory it points into."""
     tokens = separate_declarations(tokens, types) if in_function else tokens
     tokens = [t._replace(text=metal_name(t.text)) if t.kind == "word" else t for t in tokens]
-    type_words = types | {"const", "auto"}
+    type_words = types | QUALIFIERS | {"auto"}
     out, i = [], 0
     while i < len(tokens):
         t = tokens[i]
         if t.kind == "directive" and t.text[1:].split()[:1] == ["pragma"]:
             i += 1
+            continue
+        cast = pointer_cast(tokens, i, type_words)
+        if cast:
+            to, start, end = cast
+            kind = to_metal(to[:-1], types).strip()
+            out.append(f"cudaport::pointer_cast<{kind}>")
+            if end is not None:  # Written as (T*)value.
+                out.append(f"({to_metal(tokens[start:end], types, in_function)})")
+            i = start if end is None else end
+            continue
+        if t.text == "constexpr" and in_function:  # Metal cannot calculate with doubles before the program runs.
+            end = value_end(tokens, i) or i
+            doubles = any(is_double(x) or x.text in DOUBLE_NAMES or x.text == "double_cuda" for x in tokens[i:end])
+            out.append("const" if doubles else t.text)
+            i += 1
+            continue
+        if t.text == "std" and next_solid(tokens, i + 1) == i + 1 and text(tokens[i + 1:i + 3]) == "::":
+            out.append("" if tokens[i + 3].text in STD_NAMES else "metal::")
+            i += 3
             continue
         if t.kind != "word" or t.text not in type_words:
             code = METAL_WORDS.get(t.text, t.text)
@@ -365,11 +474,17 @@ def to_metal(tokens, types, in_function=False):
             out.append("auto ")  # Finds out the memory by itself.
         elif stars:
             declared = local_pointers(tokens, end) if in_function and stars == 1 else None
+            later = pointers_set_later(tokens, i, end, types) if in_function and stars == 1 and not declared else None
             if declared:
                 out.append("auto " + ", ".join(
                     f"{tokens[name].text} = cudaport::pointer<{run.strip()}>({to_metal(tokens[start:stop], types, True)})"
                     for name, start, stop in declared))
                 end = declared[-1][2]
+            elif later:
+                out.append(" ".join(
+                    (f"decltype(cudaport::pointer<{run.strip()}>({to_metal(value, types, True)}))" if value else
+                     f"device {run.strip()}*") + f" {name};" for name, value in later[0]))
+                end = later[1] + 1
             else:
                 out.append(f"device {run}" + "* " + "device * " * (stars - 1))
         else:
@@ -378,11 +493,105 @@ def to_metal(tokens, types, in_function=False):
     return "".join(out)
 
 
+def pointer_cast(tokens, i, type_words):
+    """For '(T*)value' or 'reinterpret_cast<T*>' at i: the tokens T*, where the value starts, and where it ends."""
+    if tokens[i].text in ("reinterpret_cast", "static_cast", "const_cast"):
+        start, close = next_solid(tokens, i + 1), ">"
+    elif tokens[i].text == "(":
+        start, close = i, ")"
+        before = next((t.text for t in reversed(tokens[:i]) if t.kind != "space"), "")
+        if before in ("sizeof", "alignof") or re.match(r"operator\W*$", before):
+            return None
+    else:
+        return None
+    first = end = next_solid(tokens, start + 1)
+    while end < len(tokens) and (tokens[end].kind == "space" or tokens[end].text in type_words):
+        end += 1
+    stars = end
+    while end < len(tokens) and (tokens[end].text in ("*", "const") or tokens[end].kind == "space"):
+        end += 1
+    if first == stars or end >= len(tokens) or tokens[end].text != close:
+        return None
+    to = [t for t in tokens[first:stars]] + [t for t in tokens[stars:end] if t.text == "*"]
+    value = next_solid(tokens, end + 1)
+    if to[-1].text != "*" or value >= len(tokens):
+        return None
+    if close == ">":
+        return to, value, None
+    if not (tokens[value].kind in ("word", "number", "string") or tokens[value].text in ("(", "&", "*")) or \
+            tokens[value].text in ("const", "noexcept", "override"):
+        return None
+    return to, value, value_of_cast(tokens, value)
+
+
+def value_of_cast(tokens, i):
+    """Index after the value at i that a cast in front of it applies to, such as '&x[2].y' or '(char*)p'."""
+    while True:
+        while (i := next_solid(tokens, i)) < len(tokens) and tokens[i].text in ("&", "*", "-", "+", "!", "~"):
+            i += 1
+        if i == len(tokens):
+            return i
+        if tokens[i].text != "(":
+            break
+        end = closing(tokens, i)
+        after = next_solid(tokens, end + 1)
+        if not (after < len(tokens) and (tokens[after].kind in ("word", "number") or solid(tokens[i:end])[-1].text == "*")):
+            break
+        i = after  # Another cast.
+    end = closing(tokens, i) + 1 if tokens[i].text == "(" else i + 1
+    while (after := next_solid(tokens, end)) < len(tokens):
+        if tokens[after].text in ("[", "("):
+            end = closing(tokens, after) + 1
+        elif tokens[after].text in (".", "->"):
+            end = next_solid(tokens, after + 1) + 1
+        elif text(tokens[after:after + 2]) == "::":
+            end = next_solid(tokens, after + 2) + 1
+        else:
+            break
+    return end
+
+
+def pointers_set_later(tokens, i, end, types):
+    """For 'T *a, *b;' at i, with end after the first star: each name with the first value that it gets, and the end.
+
+    That value tells which memory the pointer is for."""
+    stop = value_end(tokens, end)
+    names, at = [], end
+    while stop is not None:
+        words = [t.text for t in solid(tokens[at:stop]) if t.text not in ("*", "const", "__restrict__", "__restrict")]
+        if not (words and re.match(r"[A-Za-z_]\w*$", words[0]) and words[1:] in ([], ["=", "0"], ["=", "NULL"], ["=", "nullptr"])):
+            return None
+        names.append((words[0], " = nullptr" if words[1:] else ""))
+        if tokens[stop].text == ";":
+            break
+        at, stop = stop + 1, value_end(tokens, stop + 1)
+    if stop is None:
+        return None
+    found, rest = [], solid(tokens[stop:])
+    declared_later = {t.text for first, before, t in zip(rest, rest[1:], rest[2:]) if t.kind == "word" and (
+        before.text in types | {"auto"} or (before.text in ("*", "&") and first.text in types | {"auto"}))}
+    for name, empty in names:
+        value = None
+        for j in range(1, len(rest) - 2):
+            if rest[j].text == name and rest[j + 1].text == "=" and rest[j + 2].text != "=" and \
+                    rest[j - 1].text not in (".", "->", "*", "&"):
+                end_of_value = value_end(rest, j + 2)
+                candidate = spaced(rest[j + 2:end_of_value]) if end_of_value else []
+                words = {t.text for t in candidate}
+                known = {t.text for t in tokens[:i]}
+                if candidate and name not in words and not words <= {"0", "NULL", "nullptr"} and \
+                        not (words & declared_later) - known:
+                    value = candidate
+                    break
+        found.append((name + empty, value))
+    return (found, stop) if any(value for _, value in found) else None
+
+
 def local_pointers(tokens, i):
     """For 'T* a = x, *b = y;' with i after the first star: each name, value and end. Else None."""
     found = []
     while True:
-        if i < len(tokens) and tokens[i].text == "const":
+        while i < len(tokens) and tokens[i].text in ("const", "__restrict__", "__restrict"):
             i = next_solid(tokens, i + 1)
         equals = next_solid(tokens, i + 1)
         if equals >= len(tokens) or tokens[i].kind != "word" or tokens[equals].text != "=":
@@ -416,9 +625,9 @@ def separate_declarations(tokens, types):
     out, i, starting = [], 0, True
     while i < len(tokens):
         t = tokens[i]
-        if starting and t.kind == "word" and (metal_name(t.text) in types or t.text == "const"):
+        if starting and t.kind == "word" and (metal_name(t.text) in types or t.text in QUALIFIERS):
             start = i
-            while start < len(tokens) and (tokens[start].kind == "space" or tokens[start].text == "const"
+            while start < len(tokens) and (tokens[start].kind == "space" or tokens[start].text in QUALIFIERS
                                            or metal_name(tokens[start].text) in types):
                 start += 1
             parts, at = [], start
@@ -440,13 +649,13 @@ def separate_declarations(tokens, types):
 
 def parse_param(tokens, types):
     """Classify one function parameter as a value, pointer, const reference or reference."""
-    words = solid(tokens)
+    words = [t for t in solid(tokens) if t.text not in ("__restrict__", "__restrict")]
     equals = next((i for i, t in enumerate(words) if t.text == "="), len(words))
     default, words = words[equals:], words[:equals]
     marks = [i for i, t in enumerate(words) if t.text in ("*", "&")]
     array = next((i for i, t in enumerate(words) if t.text == "["), None)
     kind, base, name = "value", words, None
-    if words[0].text == "const" or metal_name(words[0].text) in types:
+    if words[0].text in QUALIFIERS or metal_name(words[0].text) in types:
         if marks:
             kind = {"*": "pointer", "&": "reference"}[words[marks[-1]].text]
             base, name = words[:marks[-1]], [t for t in words[marks[-1] + 1:] if t.text != "const"]
@@ -494,7 +703,7 @@ def looks_like_param(tokens, types):
     """Whether this is 'const T& name' and not an expression such as 'int(x) & mask'."""
     words = solid(tokens)
     before = words[:next((i for i, t in enumerate(words) if t.text == "="), len(words))]
-    return ((words[0].text == "const" or metal_name(words[0].text) in types)
+    return ((words[0].text in QUALIFIERS or metal_name(words[0].text) in types)
             and before[-1].kind in ("word", "punct") and not any(t.kind == "number" or t.text in "()." for t in before))
 
 
@@ -508,7 +717,9 @@ def settle_references(tokens, types):
             if groups and all(looks_like_param(g, types) for g in groups):
                 params = [parse_param(g, types) for g in groups]
                 if any("reference" in p.kind for p in params):
-                    listed = ", ".join(param_text(p, types, "thread", can_write(params))
+                    before = next((t.text for t in reversed(out) if t.kind != "space"), "")
+                    copies = len(params) == 1 and before in [t.text for t in params[0].base]  # A copy constructor.
+                    listed = ", ".join(param_text(p, types, "thread", copies or can_write(params))
                                        if "reference" in p.kind else text(p.tokens) for p in params)
                     out += [tokens[i], tokens[i]._replace(kind="raw", text=listed), tokens[end]]
                     i = end + 1
@@ -525,23 +736,25 @@ def metal_function(item, types, context):
     end = closing(tokens, about.at)
     params = [] if text(tokens[about.at + 1:end]).strip() == "void" else [
         parse_param(g, types) for g in split_commas(tokens[about.at + 1:end])]
-    head = to_metal(spaced(about.front), types)
+    doubles = any(is_double(t) or t.text in DOUBLE_NAMES or t.text == "double" for t in tokens)
+    head = to_metal(spaced([t for t in about.front if not (doubles and t.text == "constexpr")]), types)
     body = next((i for i in range(end, len(tokens)) if tokens[i].text == "{"), None)
     checks, names, choices = "", [], []
     for p in params:
         if p.kind == "pointer" and not about.template:
             names.append(f"cudaport_p{len(names)}")
-            base = " ".join(t.text for t in p.base if t.text != "const")
+            base = " ".join(t.text for t in p.base if t.text not in QUALIFIERS)
             if body is not None and p.name and "*" not in base and base != "void" and "row_of" not in base:
                 checks += (f" static_assert(metal::is_same<typename cudaport::pointee<{names[-1]}>::type, "
-                           f"{to_metal(spaced([t for t in p.base if t.text != 'const']), types).strip()}>::value, "
+                           f"{to_metal(spaced([t for t in p.base if t.text not in QUALIFIERS]), types).strip()}>::value, "
                            f"\"{p.name} points to the wrong type\");")
             choices.append([f"{names[-1]} {p.name}{text(p.default)}"])
         elif p.kind in ("pointer", "reference"):
-            choices.append([param_text(p, types, space, True) for space in ("device", "thread", "threadgroup")
-                            if p.kind == "pointer" or space != "threadgroup"])
+            choices.append([param_text(p, types, space, True) for space in ("device", "thread", "threadgroup")])
         else:
             choices.append([param_text(p, types, "thread", can_write(params))])
+    if math.prod(map(len, choices)) > 32:
+        choices = [found[:2] if p.kind == "reference" else found for p, found in zip(params, choices)]
     versions = list(itertools.product(*choices))
     if len(versions) > 32:
         # shortcut: then all references are in one memory, and so are all pointers to const and all other pointers.
@@ -617,10 +830,9 @@ class Context:
         return out
 
     def in_macro(self, directive):
-        numbers = [t for t in tokenize(re.sub(r"^#", " ", directive), "") if is_double(t)]
-        if numbers and re.match(r"#\s*define\b", directive):
-            directive = "#" + "".join(metal_number(t.text) if is_double(t) else t.text
-                                      for t in tokenize(directive[1:], ""))
+        define = re.match(r"#\s*define\s+\w+(\([^)]*\))?", directive)
+        if define:
+            directive = define.group() + to_metal(list(tokenize(directive[define.end():], "")), self.types)
         for name in self.functions:
             directive = re.sub(rf"\b{name}\s*\((\s*\))?", lambda m: f"{name}(cudaport_here" + (")" if m[1] else ", "), directive)
         return directive
@@ -677,7 +889,8 @@ def metal_item(item, types, context):
             raise Refused(t, f"{t.text}() needs to know its thread, so structs cannot call it yet")
     if item.kind == "constant":
         if "float" in item.front:  # Metal must know the value of a constant already when it compiles.
-            tokens = [t._replace(kind="raw", text=metal_number(t.text, True)) if is_double(t) else t for t in item.tokens]
+            tokens = [t._replace(kind="raw", text=metal_number(t.text, True)) if is_double(t) or t.text in DOUBLE_NAMES
+                      else t for t in item.tokens]
             return "constant " + re.sub(r"\b(static|const|constexpr|inline)\b", "", to_metal(tokens, types))
         return "constant " + re.sub(r"\b(static|const|constexpr|inline)\b", "", to_metal(item.tokens, types))
     return to_metal(settle_references(item.tokens, types), types)
@@ -745,7 +958,24 @@ def parse_kernel(item):
     return Kernel(item.front[-1], template, params, None if body is None else item.tokens[body:])
 
 
-def parse_lambda(tokens, i, number):
+def captured(before, params, body, known):
+    """What a lambda that starts with [=] captures: the variables of the function around it that it uses."""
+    def declared(words, in_lambda):
+        found = set()
+        for first, last, t, after in zip([None, None] + words, [None] + words, words, words[1:]):
+            if t.kind == "word" and last and after.text in ("=", ";", ",", ")", "(", "{", "[", ":"):
+                marked = last.text in ("*", "&") and first.kind == "word" and (not in_lambda or first.text in BUILTIN_TYPES | {"auto"})
+                if marked or last.text == ">" or (last.text == "," and not in_lambda) or (last.kind == "word" and last.text not in (
+                        "return", "else", "case", "goto", "new", "delete", "throw", "typename", "class", "struct")):
+                    found.add(t.text)
+        return found
+    words = [None] + solid(body)
+    used = [t.text for last, t in zip(words, words[1:]) if t.kind == "word" and not (last and last.text in (".", "->"))]
+    own = declared(solid(params), True) | declared(solid(body), True)
+    return [name for name in dict.fromkeys(used) if name in declared(solid(before), False) - own - known]
+
+
+def parse_lambda(tokens, i, number, known=frozenset()):
     """A lambda marked __device__ whose '[' is tokens[i], or None."""
     captures_end = closing(tokens, i)
     at, marks = next_solid(tokens, captures_end + 1), set()
@@ -754,11 +984,14 @@ def parse_lambda(tokens, i, number):
         at = next_solid(tokens, at + 1)
     if "__device__" not in marks:
         return None
-    captures = []
+    captures, everything = [], False
     for group in split_commas(tokens[i + 1:captures_end]):
         words = solid(group)
+        if text(words) == "=":
+            everything = True
+            continue
         if len(words) != 1 or words[0].kind != "word" or words[0].text == "this":
-            raise Refused(tokens[i], "a __device__ lambda must name each variable it captures, for example [dt]")
+            raise Refused(tokens[i], "a __device__ lambda can only capture with [=], or by naming variables, as in [dt]")
         captures.append(words[0].text)
     if at >= len(tokens) or tokens[at].text != "(":
         raise Refused(tokens[i], "cannot read this __device__ lambda")
@@ -767,6 +1000,8 @@ def parse_lambda(tokens, i, number):
     if any(t.text == "mutable" for t in tokens[params_end:body]):
         raise Refused(tokens[i], "mutable __device__ lambdas are not supported")
     end = closing(tokens, body)
+    if everything:
+        captures += [c for c in captured(tokens[:i], tokens[at:body], tokens[body:end + 1], known) if c not in captures]
     return Lambda(f"cudaport_lambda_{number}", captures, tokens[at:body], tokens[body:end + 1], end)
 
 
@@ -854,8 +1089,8 @@ def used_by_kernels(items, kernels, lambdas):
     """
     named = {}
     for i, item in enumerate(items):
-        if item.name and i not in kernels:
-            named.setdefault(item.name, []).append(i)
+        for name in item.names if i not in kernels else []:
+            named.setdefault(name, []).append(i)
     needed = {i for i, kernel in kernels.items() if kernel.body is not None}
     for i, item in enumerate(items):
         if item.is_functor():  # Thrust algorithms may use it, which only shows when the host side compiles.
@@ -869,7 +1104,7 @@ def used_by_kernels(items, kernels, lambdas):
     needed |= {i for word in conditions for i in named.get(word, []) if items[i].kind == "directive"}
     maybe = {}
     for i, item in enumerate(items):
-        if item.kind == "type" and i not in needed and not HOST_ONLY & {t.text for t in item.solid}:
+        if item.kind == "type" and item.type_names and i not in needed and not HOST_ONLY & {t.text for t in item.solid}:
             try:
                 for used in follow({item.name}, items, named) - needed:
                     maybe.setdefault(used, []).append(item.name)
@@ -914,17 +1149,22 @@ def translate(path, folders, defines):
             kernels[i] = parse_kernel(item)
             check_device_code(item.tokens)
 
-    lambdas = {}
+    lambdas, known = {}, {name for item in items for name in item.names}
     for i, item in enumerate(items):
         if i not in kernels and any(t.text == "__device__" for t in item.tokens):
             for j, t in enumerate(item.tokens):
-                found = parse_lambda(item.tokens, j, len(lambdas)) if t.text == "[" else None
+                found = parse_lambda(item.tokens, j, len(lambdas), known) if t.text == "[" else None
                 if found:
                     check_device_code(found.params + found.body, False)
                     lambdas[id(t)] = found
     needed, maybe = used_by_kernels(items, kernels, lambdas.values())
     needed |= set(maybe)
-    types = BUILTIN_TYPES | {metal_name(items[i].name) for i in needed if items[i].kind == "type"}
+    types = BUILTIN_TYPES | {metal_name(name) for i in needed if items[i].kind == "type" for name in items[i].type_names}
+    macros = [items[i].directive for i in sorted(needed) if items[i].kind == "directive"]
+    for macro in [f"#define {d.replace('=', ' ', 1)}" for d in defines if "=" in d] + macros:
+        define = re.match(r"#\s*define\s+(\w+)[ \t]+([\w \t]+?)\s*(//.*|/\*.*)?$", macro)  # Such as '#define REAL float'.
+        if define and {metal_name(word) for word in define.group(2).split()} <= types | QUALIFIERS:
+            types.add(define.group(1))
     context = Context(items, needed, types)
     names = {}  # Each kernel's name in the Metal code, which is not always its own: namespaces can have the same ones.
     for i, kernel in kernels.items():
@@ -936,13 +1176,17 @@ def translate(path, folders, defines):
              (RUNTIME / "double.metal").read_text(), "#endif\n"]
     doubles = [t for i in sorted(needed | set(kernels)) for t in tokens_in(items[i]) if is_double(t) or t.text.startswith("double")]
     doubles += [t for found in lambdas.values() for t in found.params + found.body if is_double(t) or t.text == "double"]
+    own = {name for item in items for name in item.names}
+    doubles += [t for i in sorted(needed | set(kernels)) for t in tokens_in(items[i]) if t.text in DOUBLE_NAMES.keys() - own]
+    doubles += [Token("word", "double", 0, str(path)) for d in defines if re.search(r"\bdouble", d)]
     if doubles:
         metal.insert(0, "#define CUDAPORT_USES_double_cuda\n")
         first = doubles[0]
         advice = f"write {first.text}f" if first.kind == "number" else "use float"
         print(f"{first.file}:{first.line}: note: double precision works, but slowly, because Apple GPUs do not have it; "
               f"{advice} where single precision is enough", file=sys.stderr)
-    metal += [f"#define {d.replace('=', ' ', 1) if '=' in d else d + ' 1'}\n" for d in defines]
+    metal += [f"#define {metal_name(d).replace('=', ' ', 1) if '=' in d else d + ' 1'}\n" for d in defines]
+    own_spaces = {t.text for item in items if item.kind == "open" for t in item.solid[1:] if t.kind == "word"}
     host, tags, position, spaces, namespaces = [], [], None, [], []
     for i, item in enumerate(items):
         code = text(item.tokens)
@@ -956,7 +1200,8 @@ def translate(path, folders, defines):
         elif item.kind == "open":
             spaces.append("namespace" in [t.text for t in item.solid])
             namespaces.append(text(item.solid[item.front.index("namespace") + 1:-1]) if spaces[-1] else "")
-            metal.append(f"\n{text(spaced(item.solid))}\n" if spaces[-1] else "")
+            unnamed = "{" if namespaces[-1] else "cudaport_unnamed {"  # Metal wants kernels in spaces that have a name.
+            metal.append(f"\n{'' if namespaces[-1] else 'inline '}{text(spaced(item.solid[:-1]))} {unnamed}\n" if spaces[-1] else "")
         elif item.kind == "close":
             metal.append("\n}\n" if spaces and namespaces.pop() is not None and spaces.pop() else "")
         elif item.kind == "kernel":
@@ -985,12 +1230,14 @@ def translate(path, folders, defines):
                          f"::cudaport::launch(cudaport_module, {name}, &cudaport_args, "
                          "sizeof cudaport_args); }")
         else:
+            if item.front[:2] == ["using", "namespace"] and item.solid[2].text in own_spaces:
+                metal.append(f"\n{text(spaced(item.solid))}\n")
             if i in needed:
                 code = line_of(item.tokens[0]) + metal_item(item, types, context)
                 if i in maybe:
                     code = f"\n#if {' || '.join(f'defined(CUDAPORT_USES_{name})' for name in maybe[i])}\n{code}\n#endif\n"
                 metal.append(code)
-            if item.kind == "function" and "__host__" not in item.front:
+            if item.kind == "function" and not {"__host__", "constexpr"} & set(item.front):
                 code = ""
             else:
                 code = to_host(item.tokens, lambdas)

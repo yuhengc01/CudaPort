@@ -761,3 +761,21 @@ inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
 #undef CUDAPORT_ASSIGN
 #undef CUDAPORT_STEP
 #undef CUDAPORT_MATH64
+
+// The constants of math.h and float.h, which are doubles.
+#define M_E CUDAPORT_F64(0x4005bf0a8b145769ul)
+#define M_LOG2E CUDAPORT_F64(0x3ff71547652b82feul)
+#define M_LOG10E CUDAPORT_F64(0x3fdbcb7b1526e50eul)
+#define M_LN2 CUDAPORT_F64(0x3fe62e42fefa39eful)
+#define M_LN10 CUDAPORT_F64(0x40026bb1bbb55516ul)
+#define M_PI CUDAPORT_F64(0x400921fb54442d18ul)
+#define M_PI_2 CUDAPORT_F64(0x3ff921fb54442d18ul)
+#define M_PI_4 CUDAPORT_F64(0x3fe921fb54442d18ul)
+#define M_1_PI CUDAPORT_F64(0x3fd45f306dc9c883ul)
+#define M_2_PI CUDAPORT_F64(0x3fe45f306dc9c883ul)
+#define M_2_SQRTPI CUDAPORT_F64(0x3ff20dd750429b6dul)
+#define M_SQRT2 CUDAPORT_F64(0x3ff6a09e667f3bcdul)
+#define M_SQRT1_2 CUDAPORT_F64(0x3fe6a09e667f3bcdul)
+#define DBL_MAX CUDAPORT_F64(0x7feffffffffffffful)
+#define DBL_MIN CUDAPORT_F64(0x0010000000000000ul)
+#define DBL_EPSILON CUDAPORT_F64(0x3cb0000000000000ul)
