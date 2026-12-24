@@ -289,7 +289,7 @@ def program(seed):
         x, y, z = maker.pick([(1, 1, 1), (7, 1, 1), (32, 1, 1), (64, 1, 1), (100, 1, 1), (256, 1, 1), (8, 8, 1), (5, 3, 2), (4, 4, 4)])
         threads = x * y * z
         kernels += KERNEL.replace("NUMBER", str(i)).replace("THREADS", str(threads)) + "\n"
-        runs += (f"    run{i}<<<dim3({(INPUTS + threads - 1) // threads}), dim3({x}, {y}, {z})>>>(in, table, out, sums, INPUTS);\n"
+        runs += (f"    run{i}<<<dim3({(INPUTS + threads - 1) // threads}), dim3({x}, {y}, {z})>>>(gpu_in, gpu_table, out, sums, INPUTS);\n"
                  f"    wrong += check({i}, work{i}, {threads}, in, table, out, sums);\n")
     checks = "\n".join(f'        if (!same(want.{name}, out[i].{name})) differs = "{name}", cpu = (double)want.{name}, gpu = (double)out[i].{name};'
                        for name, _ in maker.output())
@@ -374,8 +374,11 @@ template <typename T> bool same_real(T a, T b, T tiny) {  // GPUs may round the 
 bool same(float a, float b) { return same_real(a, b, 1.2e-38f); }
 bool same(double a, double b) { return same_real(a, b, 0.0); }
 
-int check(int number, Out (*work)(const In&, const int*), int threads, const In* in, const int* table, Out* out, unsigned int* sums) {
-    const cudaError_t error = cudaDeviceSynchronize();
+int check(int number, Out (*work)(const In&, const int*), int threads, const In* in, const int* table, Out* gpu_out, unsigned int* gpu_sums) {
+    static Out out[INPUTS];
+    unsigned int sums[16];
+    const cudaError_t error = cudaMemcpy(out, gpu_out, sizeof out, cudaMemcpyDeviceToHost);
+    cudaMemcpy(sums, gpu_sums, sizeof sums, cudaMemcpyDeviceToHost);
     int wrong = error != cudaSuccess;
     if (error) std::printf("work%d: %s\n", number, cudaGetErrorString(error));
     unsigned int want_sums[16] = {};
@@ -391,26 +394,29 @@ int check(int number, Out (*work)(const In&, const int*), int threads, const In*
     }
     for (int i = 0; i < 16; ++i)
         if (sums[i] != want_sums[i] && ++wrong <= 5) std::printf("work%d: atomic sum %d is %u, not %u\n", number, i, sums[i], want_sums[i]);
-    cudaMemset(out, 0, INPUTS * sizeof(Out));
-    cudaMemset(sums, 0, 64);
+    cudaMemset(gpu_out, 0, sizeof out);
+    cudaMemset(gpu_sums, 0, sizeof sums);
     return wrong;
 }
 
 int main() {
-    In* in;
+    static In in[INPUTS];
+    int table[64], *gpu_table;
+    In* gpu_in;
     Out* out;
-    int* table;
     unsigned int* sums;
-    cudaMallocManaged(&in, INPUTS * sizeof(In));
-    cudaMallocManaged(&out, INPUTS * sizeof(Out));
-    cudaMallocManaged(&table, 64 * sizeof(int));
-    cudaMallocManaged(&sums, 64);
-    std::memset(sums, 0, 64);
+    cudaMalloc(&gpu_in, sizeof in);
+    cudaMalloc(&gpu_table, sizeof table);
+    cudaMalloc(&out, INPUTS * sizeof(Out));
+    cudaMalloc(&sums, 64);
+    cudaMemset(sums, 0, 64);
     unsigned long long state = @SEED@ * 1000003ull + 17;
     for (int i = 0; i < 64; ++i) table[i] = (int)bits(state);
     for (int i = 0; i < INPUTS; ++i) {
 @FILL@
     }
+    cudaMemcpy(gpu_in, in, sizeof in, cudaMemcpyHostToDevice);
+    cudaMemcpy(gpu_table, table, sizeof table, cudaMemcpyHostToDevice);
     int wrong = 0;
 @RUNS@
     std::printf("random: program @SEED@, %d results, %d wrong\n", INPUTS * @FUNCTIONS@, wrong);

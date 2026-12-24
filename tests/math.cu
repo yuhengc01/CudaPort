@@ -72,19 +72,22 @@ void start(int which, const float* x, const float* y, float* out) { two_floats<<
 void start(int which, const double* x, const double* y, double* out) { two_doubles<<<COUNT / 256, 256>>>(which, x, y, out); }
 
 int main() {
-    float *x, *y, *out;
-    double *dx, *dy, *dout;
-    cudaMallocManaged(&x, COUNT * 4), cudaMallocManaged(&y, COUNT * 4), cudaMallocManaged(&out, COUNT * 4);
-    cudaMallocManaged(&dx, COUNT * 8), cudaMallocManaged(&dy, COUNT * 8), cudaMallocManaged(&dout, COUNT * 8);
+    static float x[COUNT], y[COUNT], out[COUNT];
+    static double dx[COUNT], dy[COUNT], dout[COUNT];
+    float *gx, *gy, *gout;
+    double *gdx, *gdy, *gdout;
+    cudaMalloc(&gx, sizeof x), cudaMalloc(&gy, sizeof y), cudaMalloc(&gout, sizeof out);
+    cudaMalloc(&gdx, sizeof dx), cudaMalloc(&gdy, sizeof dy), cudaMalloc(&gdout, sizeof dout);
 #define TEST(x, y, out, arguments, cpu, name, low, high, allowed) \
     for (int i = 0; i < COUNT; ++i) x[i] = random_between(low, high), y[i] = random_between(-3, 3); \
+    cudaMemcpy(g##x, x, sizeof x, cudaMemcpyHostToDevice), cudaMemcpy(g##y, y, sizeof y, cudaMemcpyHostToDevice); \
     start arguments; \
-    if (cudaDeviceSynchronize()) ++bad; \
+    if (cudaMemcpy(out, g##out, sizeof out, cudaMemcpyDeviceToHost)) ++bad; \
     compare(name, x, y, out, [](double a, double b) -> double { (void)b; return cpu; }, allowed);
-#define FLOAT_TEST(number, gpu, cpu, low, high, allowed) TEST(x, y, out, (number, x, out), cpu(a), #gpu, low, high, allowed)
-#define DOUBLE_TEST(number, gpu, cpu, low, high, allowed) TEST(dx, dy, dout, (number, dx, dout), cpu(a), #gpu, low, high, allowed)
-#define PAIR_TEST(number, gpu, cpu, low, high, allowed) TEST(x, y, out, (number, x, y, out), cpu(a, b), #gpu, low, high, allowed)
-#define DOUBLE_PAIR_TEST(number, gpu, cpu, low, high, allowed) TEST(dx, dy, dout, (number, dx, dy, dout), cpu(a, b), #gpu, low, high, allowed)
+#define FLOAT_TEST(number, gpu, cpu, low, high, allowed) TEST(x, y, out, (number, gx, gout), cpu(a), #gpu, low, high, allowed)
+#define DOUBLE_TEST(number, gpu, cpu, low, high, allowed) TEST(dx, dy, dout, (number, gdx, gdout), cpu(a), #gpu, low, high, allowed)
+#define PAIR_TEST(number, gpu, cpu, low, high, allowed) TEST(x, y, out, (number, gx, gy, gout), cpu(a, b), #gpu, low, high, allowed)
+#define DOUBLE_PAIR_TEST(number, gpu, cpu, low, high, allowed) TEST(dx, dy, dout, (number, gdx, gdy, gdout), cpu(a, b), #gpu, low, high, allowed)
     FLOATS(FLOAT_TEST)
     DOUBLES(DOUBLE_TEST)
     PAIRS(PAIR_TEST)

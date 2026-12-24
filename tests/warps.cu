@@ -39,11 +39,12 @@ __global__ void together(double* sum, unsigned long long* total, float* most, un
 
 int main(int arguments, char** argument) {
     const int blocks = 5, threads = 256, count = arguments > 1 ? std::atoi(argument[1]) : 100000;
-    int* out;
+    static int out[blocks * threads * 12];
+    int* gpu_out;
     int wrong = 0;
-    cudaMallocManaged(&out, blocks * threads * 12 * sizeof(int));
-    exchange<<<blocks, threads>>>(out);
-    cudaDeviceSynchronize();
+    cudaMalloc(&gpu_out, sizeof out);
+    exchange<<<blocks, threads>>>(gpu_out);
+    cudaMemcpy(out, gpu_out, sizeof out, cudaMemcpyDeviceToHost);
     for (int i = 0; i < blocks * threads; ++i) {
         const int* mine = out + 12 * i;
         const int lane = i % 32, warp = i - lane;
@@ -53,18 +54,15 @@ int main(int arguments, char** argument) {
         wrong += mine[9] != __builtin_popcount(i) + 100 * (i ? __builtin_clz(i) : 32) + 10000 * __builtin_ffs(i);
         wrong += mine[10] != int(__builtin_bitreverse32(i) >> 20) || mine[11] != 0x00771166;
     }
-    double* sum;
-    unsigned long long* total;
-    float* most;
-    unsigned int* around;
-    cudaMallocManaged(&sum, 8 * sizeof(double)), cudaMallocManaged(&total, 8), cudaMallocManaged(&most, 4), cudaMallocManaged(&around, 4);
-    for (int i = 0; i < 8; ++i) sum[i] = 0;
-    *total = 5, *most = -1, *around = 0;
-    together<<<(count + 255) / 256, 256>>>(sum, total, most, around, count);
-    cudaDeviceSynchronize();
+    struct Sums { double sum[8]; unsigned long long total; float most; unsigned int around; } s = {{}, 5, -1, 0}, *gpu;
+    cudaMalloc(&gpu, sizeof s);
+    cudaMemcpy(gpu, &s, sizeof s, cudaMemcpyHostToDevice);
+    together<<<(count + 255) / 256, 256>>>(gpu->sum, &gpu->total, &gpu->most, &gpu->around, count);
+    cudaMemcpy(&s, gpu, sizeof s, cudaMemcpyDeviceToHost);
+    const double* sum = s.sum;
     wrong += sum[0] != 0.25 * count * (count - 1.0) / 2 || sum[1] != (count + 6) / 7 || sum[7] != count / 7;
-    wrong += *total != 5 + 3000000000ull * count + (unsigned long long)count * (count - 1) / 2;
-    wrong += *most != count - 1 || *around != count % 10;
+    wrong += s.total != 5 + 3000000000ull * count + (unsigned long long)count * (count - 1) / 2;
+    wrong += s.most != count - 1 || s.around != count % 10u;
     const cudaError_t error = cudaGetLastError();
     std::printf("warps: %d wrong, %s\n", wrong, cudaGetErrorString(error));
     return wrong || error;

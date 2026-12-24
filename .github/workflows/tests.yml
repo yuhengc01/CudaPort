@@ -31,3 +31,17 @@ jobs:
           E
       - name: Run the tests
         run: tests/run.sh
+  random:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare the GPU with the CPU in some random programs
+        run: benchmark/run.py random --count 15 --jobs 3 --memory 3000
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: random
+          path: benchmark/results/random*

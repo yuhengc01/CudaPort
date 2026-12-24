@@ -7,12 +7,11 @@ few() { while [ "$(jobs -rp | wc -l)" -ge 3 ]; do sleep 0.1; done; }  # Compilin
 
 run() {  # run <name> <arguments for cudaport>. The trace line proves the kernel completed on the GPU.
     name=$1; shift
-    if ./cudaport "$@" -o "$work/$name" && CUDAPORT_TRACE=1 "$work/$name" >"$work/$name.out" 2>"$work/$name.trace" &&
-        grep -q '^cudaport: .* ran on Apple' "$work/$name.trace"; then
-        echo "PASS $(cat "$work/$name.out")"
-    else
-        echo "FAIL $name"; cat "$work/$name.out" "$work/$name.trace" 2>/dev/null; touch "$work/failed"
+    if ./cudaport "$@" -o "$work/$name" && CUDAPORT_TRACE=1 "$work/$name" >"$work/$name.out" 2>"$work/$name.trace"; then
+        grep -q "not tested" "$work/$name.out" && echo "SKIP $(cat "$work/$name.out")" && return
+        grep -q '^cudaport: .* ran on Apple' "$work/$name.trace" && echo "PASS $(cat "$work/$name.out")" && return
     fi
+    echo "FAIL $name"; cat "$work/$name.out" 2>/dev/null; tail -n 40 "$work/$name.trace" 2>/dev/null; touch "$work/failed"
 }
 
 refuse() {  # refuse <case> <expected message> <device code>

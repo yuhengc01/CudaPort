@@ -188,6 +188,10 @@ void* allocate(size_t size, bool shared) {
         [s.resident commit];
         return reinterpret_cast<void*>(buffer.gpuAddress);
     }
+    static bool told = false;
+    if (!told) std::fprintf(stderr, "cudaport: this Mac does not let the CPU use the GPU's addresses, as virtual Macs do "
+                                    "not, so memory that both share is not available\n");
+    told = true;
     return nullptr;
 }
 

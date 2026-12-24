@@ -48,10 +48,10 @@ __global__ void arrays(const float grid[][3][WIDE], int list[5], int by = 3) {
     list[3] = Holder(10).take(by + 1);
 }
 int main() {
-    float (*grid)[3][WIDE]; int* list; cudaMallocManaged(&grid, 96); cudaMallocManaged(&list, 20);
-    for (int i = 0; i < 24; i++) (&grid[0][0][0])[i] = i;
-    list[0] = 1; list[4] = 6;
-    arrays<<<1, 4>>>(grid, list); cudaDeviceSynchronize();
+    float (*grid)[3][WIDE], numbers[24]; int *gpu_list, list[5] = {1, 0, 0, 0, 6}; cudaMalloc(&grid, 96); cudaMalloc(&gpu_list, 20);
+    for (int i = 0; i < 24; i++) numbers[i] = i;
+    cudaMemcpy(grid, numbers, 96, cudaMemcpyHostToDevice); cudaMemcpy(gpu_list, list, 20, cudaMemcpyHostToDevice);
+    arrays<<<1, 4>>>(grid, gpu_list); cudaMemcpy(list, gpu_list, 20, cudaMemcpyDeviceToHost);
     int *out, got[17]; Old *old, o[2] = {{0, {0, 0, 0}}, {7, make_float3(1, 20, 3)}}; Node *nodes; float *f, gf[2];
     cudaMalloc(&out, sizeof got); cudaMemset(out, 0, sizeof got);
     cudaMalloc(&old, sizeof o); cudaMemcpy(old, o, sizeof o, cudaMemcpyHostToDevice);

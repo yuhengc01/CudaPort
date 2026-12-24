@@ -36,6 +36,8 @@ __global__ void reverse(int* data) {
 }
 
 int main() {
+    void* both;
+    if (cudaMallocManaged(&both, 4)) return std::puts("memory: not tested, because this Mac cannot share memory"), 0;
     int wrong = 0;
     // A list whose links the CPU writes and the GPU follows: both must see the same addresses.
     Node* nodes;
