@@ -442,6 +442,19 @@ def methods(tokens, own):
     return found
 
 
+def on_the_cpu(item):
+    """A struct for the CPU side, which only declares the methods that only the GPU has: they may use what no CPU has."""
+    tokens, out, at = item.tokens, [], 0
+    for name, _, end, body, last in methods(tokens, item.type_names):
+        start = next((i + 1 for i in range(name - 1, -1, -1) if tokens[i].text in ("{", "}", ";", ":")), 0)
+        front = {t.text for t in tokens[start:name]}
+        if body and "__device__" in front and not front & {"__host__", "constexpr", "virtual"}:
+            lines = text(tokens[body:last]).count("\n")
+            out += tokens[at:body] + [tokens[body]._replace(kind="raw", text=";" + "\n" * lines)]
+            at = last + 1
+    return out + tokens[at:]
+
+
 def outside(tokens, found):
     """The tokens of a struct without its methods."""
     out, at = [], 0
@@ -1445,6 +1458,7 @@ def translate(path, folders, defines):
     if context.pools:
         metal.insert(0, f"#define CUDAPORT_POOLS {len(context.pools)}\n")
     own_spaces = {t.text for item in items if item.kind == "open" for t in item.solid[1:] if t.kind == "word"}
+    own_spaces |= {"cooperative_groups"} | ({"cub"} if cub else set())
     host, tags, position, spaces, namespaces = [], [], None, [], []
     for i, item in enumerate(items):
         code = text(item.tokens)
@@ -1490,8 +1504,8 @@ def translate(path, folders, defines):
                          "sizeof cudaport_args); }")
         else:
             words = [t.text for t in item.solid]
-            if words[:2] == ["using", "namespace"] and words[2] in own_spaces | {"cooperative_groups"} or (
-                    words[:1] == ["namespace"] and words[2:3] == ["="] and words[3] in own_spaces | {"cooperative_groups"}):
+            if words[:2] == ["using", "namespace"] and words[2] in own_spaces or (
+                    words[:1] == ["namespace"] and words[2:3] == ["="] and words[3] in own_spaces):
                 metal.append(f"\n{text(spaced(item.solid))}\n")
             if i in needed:
                 split = open_conditions(item.tokens[:item.about.at]) if item.kind == "function" else ""
@@ -1504,7 +1518,7 @@ def translate(path, folders, defines):
             if item.kind == "function" and not {"__host__", "constexpr"} & set(item.front):
                 code = open_conditions(item.tokens)
             else:
-                code = to_host(item.tokens, lambdas)
+                code = to_host(on_the_cpu(item) if item.kind == "type" else item.tokens, lambdas)
             if item.kind == "shared variable":
                 code = ""
             elif item.kind == "device variable" and "extern" not in item.front:

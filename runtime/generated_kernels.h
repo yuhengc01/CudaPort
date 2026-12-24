@@ -73,6 +73,11 @@ struct Metal<double> {
     static std::string name() { return "double_cuda"; }  // In double.metal.
     static std::string declaration() { return ""; }
 };
+template <>
+struct Metal<const double> {
+    static std::string name() { return "const double_cuda"; }
+    static std::string declaration() { return ""; }
+};
 template <typename T>
 struct Metal<T*> {
     static std::string name() {

@@ -126,7 +126,7 @@ class Runner:
         if code == 0:
             return program, "", ""
         first = next((line for line in log.splitlines() if "error:" in line), log.strip()[-200:] or str(code))
-        errors = "\n".join(line for line in log.splitlines() if re.search(r"error|cudaport:|undefined|symbol", line, re.I))
+        errors = "\n".join(line for line in log.splitlines() if re.search(r"error|cudaport:|undefined|symbol|referenced from", line, re.I))
         return None, re.sub(r"^.*?error: ", "", first)[:160], errors[:1500]
 
 

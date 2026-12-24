@@ -7,7 +7,8 @@
 
 struct Largest { template <typename T> __device__ T operator()(const T& a, const T& b) const { return a > b ? a : b; } };
 struct After { __device__ int2 operator()(const int2& a, const int2& b) const { return make_int2(a.x, b.y); } };  // The order matters.
-typedef cub::KeyValuePair<int, float> Pair;
+using namespace cub;
+typedef KeyValuePair<int, float> Pair;
 
 template <typename T, int THREADS> __device__ void block_sum(T& value) {
     typedef cub::BlockReduce<T, THREADS> BlockReduce;

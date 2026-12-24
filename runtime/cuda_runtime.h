@@ -50,6 +50,8 @@ enum cudaMemcpyKind {
 struct dim3 {
     unsigned int x, y, z;
     constexpr dim3(unsigned int x = 1, unsigned int y = 1, unsigned int z = 1) : x(x), y(y), z(z) {}
+    constexpr dim3(uint3 v) : x(v.x), y(v.y), z(v.z) {}
+    constexpr operator uint3() const { return uint3{x, y, z}; }
 };
 
 #ifdef __CUDACC__  // Methods of structs may mention these. Only kernels have them, so using them on the CPU does not link.

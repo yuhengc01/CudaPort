@@ -89,7 +89,9 @@ int main() {
 #define LAUNCH(kernel, count, ...) \
     kernel \
         <<<1, count>>>(__VA_ARGS__)
-    LAUNCH(dialect, COUNT, out, in, rows, COUNT, last);
+    dim3 threads(1);
+    threads = make_uint3(COUNT, 1, 1);
+    LAUNCH(dialect, threads, out, in, rows, COUNT, last);
     cudaMemcpy(&end, last, sizeof end, cudaMemcpyDeviceToHost);
     float scale = 3, shift = 1;
     thrust::transform(thrust::device, in, in + COUNT, scaled, [=] __device__(float v) { float w = v * scale; return w + shift; });
