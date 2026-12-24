@@ -31,7 +31,7 @@ few; refuse wrong_pointer "points to the wrong type" \
     '__device__ int f(int* p) { return *p; } __global__ void k(float* x) { x[0] = f((int*)x) + f(x); }' &
 few; refuse long_double "long double is not supported" '__global__ void k(float* x) { x[0] = 0.1L; }' &
 few; refuse class_kernel "inside a class" 'struct A { __global__ void k(int* x) {} };' &
-few; refuse thread_in_struct "not in structs" 'struct A { __device__ int f() { return threadIdx.x; } }; __global__ void k(int* x) { A a; x[0] = a.f(); }' &
+few; refuse thread_in_constructor "not in constructors" 'struct A { int i; __device__ A() { i = threadIdx.x; } }; __global__ void k(int* x) { A a; x[0] = a.i; }' &
 few; refuse unknown_function "the GPU side did not compile" '__global__ void k(int* x) { x[0] = missing(1); }' &
 wait
 [ ! -e "$work/failed" ] && echo "All tests passed." || { echo "Some tests failed."; exit 1; }

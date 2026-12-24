@@ -59,7 +59,7 @@ Add `CUDAPORT_TRACE=1` before a program to see each kernel run on the GPU.
 
 - Kernels launched with `kernel<<<grid, block>>>(...)`, in one or several `.cu` files, also
   template kernels and kernels in namespaces
-- `blockIdx`, `threadIdx`, `blockDim`, `gridDim`, `__syncthreads()`, also in `__device__` functions
+- `blockIdx`, `threadIdx`, `blockDim`, `gridDim`, `__syncthreads()`, also in `__device__` functions and methods
 - `__shared__` arrays of fixed and dynamic size, also in `__device__` functions, `__device__` and `__constant__` variables
 - `double`, calculated with whole numbers because Apple GPUs do not have it. `+ - * /`,
   `sqrt`, `fma` and conversions give the same bits as real hardware; functions such as `exp`
@@ -70,6 +70,7 @@ Add `CUDAPORT_TRACE=1` before a program to see each kernel run on the GPU.
 - `atomicAdd`, `atomicMin`, `atomicCAS` and the other basic atomics on 32-bit numbers, and
   `atomicAdd` on 64-bit ones
 - Vectors such as `float3`, `int3` and `uchar4`, with CUDA's sizes and `helper_math.h`
+- The basic functions of cuBLAS, such as `axpy`, `dot`, `gemv` and `gemm`, for `float` and `double`, and `gemm` for `half`
 - Thrust's `device_vector` and `host_vector`, and algorithms such as `transform`, `reduce`, `sort`,
   `copy_if` and both scans, with functions, functors and `__device__` lambdas such as `[=]`
 - Memory that the CPU and GPU share (`cudaMallocManaged`, `cudaMallocHost`), linked lists included
@@ -78,8 +79,8 @@ Add `CUDAPORT_TRACE=1` before a program to see each kernel run on the GPU.
 
 ## What does not work yet
 
-- Textures, kernels inside a class, `blockIdx` and `threadIdx` in methods of structs
-- Thrust's special iterators, CUB, cuBLAS, cuFFT and OpenGL sharing
+- Textures, kernels inside a class, `threadIdx` in constructors, operators and lambdas
+- Thrust's special iterators, CUB, cuFFT, OpenGL sharing, and cuBLAS functions other than the ones above
 
 Two differences that CudaPort cannot report: Apple GPUs ignore a kernel's access outside
 its memory, where NVIDIA's stop with an error, and math functions given an integer, like

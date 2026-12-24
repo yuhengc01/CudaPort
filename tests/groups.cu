@@ -27,6 +27,19 @@ __device__ int twice(int value) {
     return one[threadIdx.x] * other;
 }
 
+__constant__ int hundreds[2] = {100, 200};
+struct Here {
+    int by;
+    __device__ Here(int by) : by(by) {}
+    static __device__ int lane() { return threadIdx.x % 32; }
+    __device__ int number(const int& more) const { return blockIdx.x * blockDim.x + lane() + this->first() + more * by; }
+    __device__ int first() const { return threadIdx.x / 32 * 32; }
+    __device__ int from_right() const;
+    template <int By> __device__ int hundred() const { return hundreds[By]; }
+    __device__ int sum() const { __shared__ int all[THREADS]; all[threadIdx.x] = by; __syncthreads(); return all[0] + all[1]; }
+};
+__device__ int Here::from_right() const { return __shfl_xor_sync(~0u, lane(), 31); }
+
 __global__ void groups(const float* in, float* sums, long long* long_sums, int* others) {
     auto block = cg::this_thread_block();
     const int i = blockIdx.x * block.size() + block.thread_rank();
@@ -36,6 +49,8 @@ __global__ void groups(const float* in, float* sums, long long* long_sums, int* 
     block.sync();
     auto four = cg::tiled_partition<4>(block);
     others[i] = neighbour() + twice(i) + cg::reduce(four, i, cg::greater<int>()) + four.any(i % 8 == 0);
+    const Here here(3);
+    others[i] += here.number(2) - i - 6 + Here::lane() + here.from_right() - 31 + here.hundred<1>() - 200 + here.sum() - 6;
     if (i % 3 == 0) {
         auto together = cg::coalesced_threads();
         others[i] += 1000 * together.shfl(i, 1) + together.size() + together.thread_rank() + 100 * __popc(__ballot(i % 2 == 0));

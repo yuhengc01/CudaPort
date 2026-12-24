@@ -402,8 +402,52 @@ def check_device_code(tokens, in_kernel=True):
         if (t.text == "double" and before and before.text == "long") or (is_double(t) and t.text[-1] in "lL"):
             raise Refused(t, "long double is not supported in device code")
         if t.text in THREAD_WORDS and not in_kernel:
-            raise Refused(t, f"{t.text} can only be used in kernels and __device__ functions for now, not in structs "
-                             "or lambdas; pass it as an argument")
+            raise Refused(t, f"{t.text} can only be used in kernels, functions and methods for now, not in constructors, "
+                             "operators or lambdas; pass it as an argument")
+
+
+def check_type(item):
+    check_device_code(item.tokens)
+    check_device_code(outside(item.tokens, methods(item.tokens, item.type_names)), False)
+
+
+def methods(tokens, own):
+    """The name, '(', ')', '{' and '}' of each method of a struct, but not of constructors and operators."""
+    found = []
+    i = next((i for i, t in enumerate(tokens) if t.text == "{"), len(tokens)) + 1
+    while i < len(tokens):
+        t, after = tokens[i], next_solid(tokens, i + 1)
+        if t.text == "operator" or (t.text in own and after < len(tokens) and tokens[after].text == "("):
+            i = after if t.text in own else closing(tokens, next(j for j in range(i, len(tokens)) if tokens[j].text == "(")) + 1
+            last = ""
+            while i < len(tokens) and tokens[i].text != ";" and not (tokens[i].text == "{" and last in (")", "}", "const", "noexcept")):
+                i = closing(tokens, i) if tokens[i].text in ("(", "{") else i
+                last = last if tokens[i].kind == "space" else tokens[i].text
+                i += 1
+            i = closing(tokens, i) + 1 if i < len(tokens) and tokens[i].text == "{" else i
+        elif t.kind == "word" and t.text not in ATTRIBUTES | {"decltype", "static_assert"} and \
+                after < len(tokens) and tokens[after].text == "(":
+            end = closing(tokens, after)
+            body = next((j for j in range(end, len(tokens)) if tokens[j].text in ("{", ";", "=", ",")), None)
+            if body is None:
+                break
+            last = closing(tokens, body) if tokens[body].text == "{" else None
+            found.append((i, after, end, body if last else None, last))
+            i = last + 1 if last else body
+        elif t.text in ("(", "[", "{"):
+            i = closing(tokens, i) + 1
+        else:
+            i += 1
+    return found
+
+
+def outside(tokens, found):
+    """The tokens of a struct without its methods."""
+    out, at = [], 0
+    for name, _, end, _, last in found:
+        out += tokens[at:name]
+        at = (last or end) + 1
+    return out + tokens[at:]
 
 
 def is_double(token):
@@ -827,26 +871,30 @@ class Context:
             elif item.kind == "shared variable":
                 self.shared[item.name] = item
         special = THREAD_WORDS | WARP_FUNCTIONS | {"extern", "__shared__"} | set(self.variables) | set(self.shared)
-        users = [(items[i], words_in(items[i].tokens) - {"extern" if items[i].solid[0].text == "extern" else ""})
-                 for i in needed if items[i].kind in ("function", "directive")]
+        users = [(items[i], items[i].name, items[i].tokens) for i in needed if items[i].kind in ("function", "directive")]
+        own = [(items[i], items[i].tokens[name].text, items[i].tokens[start:end] if end else [])  # Some are defined elsewhere.
+               for i in needed if items[i].kind == "type"
+               for name, _, _, start, end in methods(items[i].tokens, items[i].type_names)]
+        self.uses = {}
+        for item, name, tokens in users + own:
+            words = words_in(tokens) - {"extern" if item.solid[0].text == "extern" else ""}
+            self.uses[name] = self.uses.get(name, set()) | words
         found = True
         while found:
-            found = {item.name for item, words in users if item.name not in special and words & special}
+            found = {name for name, words in self.uses.items() if name not in special and words & special}
             special |= found
-            self.functions |= {item.name for item, _ in users if item.kind == "function" and item.name in found}
+            self.functions |= found & ({name for item, name, _ in users if item.kind == "function"} | {name for _, name, _ in own})
+        self.methods = self.functions & {name for _, name, _ in own}
         self.functions |= WARP_FUNCTIONS
-        self.uses = {}
-        for item, words in users:
-            self.uses[item.name] = self.uses.get(item.name, set()) | words
         self.pools = []  # (who needs it, its size) for each __shared__ variable that functions use.
         self.pool_of = {}  # The number of the first one that a declaration makes; or a variable's own.
-        for item, _ in users:
-            for i, t in enumerate(item.tokens):
-                if t.text == "__shared__" and "extern" not in [x.text for x in solid(item.tokens[max(0, i - 4):i])]:
+        for item, name, tokens in users + own:
+            for i, t in enumerate(tokens):
+                if t.text == "__shared__" and "extern" not in [x.text for x in solid(tokens[max(0, i - 4):i])]:
                     self.pool_of[id(t)] = len(self.pools)
-                    self.pools += [(item.name, self.size_for_any_type(item, *v)) for v in shared_variables(item.tokens, i)[0]]
+                    self.pools += [(name, self.size_for_any_type(item, *v)) for v in shared_variables(tokens, i)[0]]
         for name, item in self.shared.items():
-            if "extern" not in item.front and any(name in words for _, words in users):
+            if "extern" not in item.front and any(name in words for words in self.uses.values()):
                 self.pool_of[name] = len(self.pools)
                 self.pools.append((name, f"sizeof(cudaport_type_{name})"))
 
@@ -897,7 +945,7 @@ class Context:
                 continue
             out.append(t)
             i += 1
-            if t.text in self.functions and before not in (".", "->") and after < len(tokens):
+            if t.text in self.functions and (before not in (".", "->") or t.text in self.methods) and after < len(tokens):
                 if tokens[after].text == "<":
                     end = closing(tokens, after, ("<", ">"))
                     out += tokens[i:end + 1]
@@ -907,6 +955,22 @@ class Context:
                     out += tokens[i:after + 1] + [t._replace(kind="raw", text="cudaport_here" + ("" if empty else ", "))]
                     i = after + 1
         return out
+
+    def in_methods(self, tokens, own):
+        """A struct whose methods get the context if they need it. Methods with the same name all get it."""
+        out, at = [], 0
+        for name, start, end, body, last in methods(tokens, own):
+            if tokens[name].text not in self.methods:
+                continue
+            raw = lambda code: tokens[name]._replace(kind="raw", text=code)
+            empty = text(tokens[start + 1:end]).strip() in ("", "void")
+            out += tokens[at:start + 1] + [raw("cudaport_context cudaport_here" + ("" if empty else ", "))]
+            at = end if empty else start + 1
+            if body:
+                inside = tokens[body + 1:last]
+                out += tokens[at:body + 1] + [raw(f"{self.declare(inside)} {{")] + self.pass_on(inside) + [raw("}")]
+                at = last
+        return out + tokens[at:]
 
     def in_macro(self, directive):
         define = re.match(r"#\s*define\s+\w+(\([^)]*\))?", directive)
@@ -981,9 +1045,11 @@ def metal_item(item, types, context):
             return ""  # Each kernel that uses it declares it.
         (base, name, sizes), *_ = shared_variables(item.tokens, next(i for i, t in enumerate(item.tokens) if t.text == "__shared__"))[0]
         return f"typedef {to_metal(spaced(base), types)} cudaport_type_{name.text}{to_metal(spaced(sizes), types)};"
-    for i, t in enumerate(item.solid[:-1]):
-        if t.text in context.functions and item.solid[i + 1].text == "(" and item.solid[i - 1].text not in (".", "->"):
-            raise Refused(t, f"{t.text}() needs to know its thread, so structs cannot call it yet")
+    if item.kind == "type":
+        words = solid(outside(item.tokens, methods(item.tokens, item.type_names)))
+        for before, t, after in zip([None] + words, words, words[1:]):
+            if t.text in context.functions and after.text == "(" and (before.text not in (".", "->") or t.text in context.methods):
+                raise Refused(t, f"{t.text}() needs to know its thread, so constructors and operators cannot call it yet")
     if item.kind == "constant":
         if "float" in item.front:  # Metal must know the value of a constant already when it compiles.
             tokens = [t._replace(kind="raw", text=metal_number(t.text, True)) if is_double(t) or t.text in DOUBLE_NAMES
@@ -998,7 +1064,7 @@ def metal_item(item, types, context):
         if plain and len(plain) < len(groups):
             pointers = "".join(f" typedef device {text(solid(plain[0]))} {text(solid(g))};" for g in groups if g not in plain)
             tokens = tokens[:start] + [t for i, g in enumerate(plain) for t in ([tokens[-1]._replace(text=",")] if i else []) + g] + tokens[-1:]
-    return to_metal(settle_references(tokens, types), types) + pointers
+    return to_metal(context.in_methods(settle_references(tokens, types), item.type_names), types) + pointers
 
 
 def metal_kernel(kernel, unique, types, context):
@@ -1208,7 +1274,7 @@ def used_by_kernels(items, kernels, lambdas):
     needed = {i for i, kernel in kernels.items() if kernel.body is not None}
     for i, item in enumerate(items):
         if item.is_functor():  # Thrust algorithms may use it, which only shows when the host side compiles.
-            check_device_code(item.tokens, False)
+            check_type(item)
             needed.add(i)
     needed |= follow(set().union(*(words_in(items[i].tokens) for i in needed), {"operator"},
                                  *(words_in(found.params + found.body) for found in lambdas)), items, named)
@@ -1240,7 +1306,10 @@ def follow(pending, items, named):
             if item.kind == "directive":
                 code = list(tokenize(re.sub(r"^#\s*define\s+\w+(\([^)]*\))?", "", item.directive), item.file))
                 code = [t._replace(line=item.solid[0].line) for t in code]
-            check_device_code(code, item.kind in ("directive", "function"))
+            if item.kind == "type":
+                check_type(item)
+            else:
+                check_device_code(code, item.kind in ("directive", "function"))
             usable.append(i)
         needed |= set(usable)
         pending |= set().union(*(words_in(items[i].tokens) for i in usable)) - seen
@@ -1310,7 +1379,7 @@ def translate(path, folders, defines):
     items = [settle_conditions(without_struct(item, own_types), defined) for item in items]
     included = [found[1] for item in items if item.kind == "directive"
                 for found in [re.match(r'#\s*include\s*[<"]([^>"]+)', item.directive)] if found]
-    halves = bool({"cuda_fp16.h", "cuda_bf16.h"} & set(included))
+    halves = bool({"cuda_fp16.h", "cuda_bf16.h", "cublas_v2.h"} & set(included))
     kernels, spaces = {}, []
     for i, item in enumerate(items):
         if item.kind == "close" and spaces:

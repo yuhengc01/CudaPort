@@ -52,3 +52,21 @@ jobs:
         with:
           name: random
           path: benchmark/results/random*
+  lock:  # Temporary: how often and how long does a kernel hang whose threads all add to the same double?
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare ways to wait
+        run: |
+          for wait in 0 256 2048; do
+            if [ $wait = 0 ]; then sed -i '' 's/uint wait = 8;/uint wait = 0;/' runtime/double.metal; else sed -i '' "s/uint wait = 0;/uint wait = 8;/; s/LONGEST_WAIT .*u$/LONGEST_WAIT ${wait}u/" runtime/double.metal; fi
+            ./cudaport tests/warps.cu -o warps$wait
+          done
+          for i in $(seq 1 60); do for wait in 0 256 2048; do
+            CUDAPORT_TRACE=1 ./warps$wait > out.txt 2> trace.txt || echo "FAILED"  >> out.txt
+            echo "$wait $(grep together trace.txt | grep -oE '[0-9.]+ us') $(cat out.txt | tr '\n' ' ')"
+          done; done > all.txt
+          for wait in 0 256 2048; do echo "wait $wait: $(grep -c "^$wait .*FAILED" all.txt) failed; times: $(grep "^$wait " all.txt | awk '{print int($2/1000)}' | sort -n | tr '\n' ' ')"; done

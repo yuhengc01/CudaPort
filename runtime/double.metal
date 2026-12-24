@@ -721,11 +721,13 @@ CUDAPORT_SINCOS(threadgroup)
 // after another, with a single change to the memory: if thousands of threads waited for each other, the GPU would
 // take so long that macOS stops it. Every access is an exchange or the like, because a plain atomic load may
 // see an old copy in the GPU core's cache again and again, and then never notices that it is its turn.
+#define CUDAPORT_LONGEST_WAIT 256u
 inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
     device metal::atomic_uint* const half_of = (device metal::atomic_uint*)p;
     const uint taken = 0x7ff8c0dau;
     double_cuda old = 0;
     bool done = false;
+    uint wait = 8;
     while (!metal::simd_all(done)) {
         if (!done && metal::all(metal::simd_broadcast_first(as_type<cudaport::metal_uint2>(ulong(p))) == as_type<cudaport::metal_uint2>(ulong(p)))) {
             cudaport::metal_uint2 now = {0, taken};  // Lower and upper half.
@@ -754,6 +756,9 @@ inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
                     __threadfence();
                     metal::atomic_exchange_explicit(half_of + 1, now.y, metal::memory_order_relaxed);
                 }
+            } else {  // Ask less and less often, so that the warp which is adding gets through.
+                for (volatile uint left = wait; left > 0; left = left - 1) {}
+                wait = metal::min(wait * 2, CUDAPORT_LONGEST_WAIT);
             }
         }
     }

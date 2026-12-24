@@ -75,7 +75,14 @@ struct Metal<double> {
 };
 template <typename T>
 struct Metal<T*> {
-    static std::string name() { return "device " + Metal<T>::name() + "*"; }
+    static std::string name() {
+        return std::is_pointer_v<T> ? Metal<T>::name() + " device*" : "device " + Metal<T>::name() + "*";
+    }
+    static std::string declaration() { return ""; }
+};
+template <typename T>
+struct Metal<T* const> {
+    static std::string name() { return Metal<T*>::name() + " const"; }
     static std::string declaration() { return ""; }
 };
 template <typename Tag, typename... Captures>

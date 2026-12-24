@@ -45,6 +45,12 @@ template <typename T> inline constant T* pointer(constant T* p) { return p; }
 template <typename T, typename U> inline constant T* pointer_cast(constant U* p) { return (constant T*)p; }
 template <typename T, typename U> inline device T* pointer_cast(U address) { return (device T*)address; }
 
+// Matrix number i, of matrices one after another or of a list of them.
+template <typename T> inline device T* matrix(device T* first, uint i, long far) { return first + i * far; }
+template <typename T> inline device T* matrix(device T* const device* list, uint i, long) { return list[i]; }
+template <typename T> inline device T* matrix(device T* device* list, uint i, long) { return list[i]; }
+template <typename T, typename From> inline void store(device T* to, From value) { *to = T(value); }
+
 template <typename To, typename From> inline To copy_bytes(To to, From from, ulong size) {
     for (ulong i = 0; i < size; ++i) pointer_cast<uchar>(to)[i] = pointer_cast<const uchar>(from)[i];
     return to;
