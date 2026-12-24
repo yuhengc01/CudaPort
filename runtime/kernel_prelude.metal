@@ -44,6 +44,18 @@ template <typename T> inline constant T* pointer(constant T* p) { return p; }
 template <typename T, typename U> inline constant T* pointer_cast(constant U* p) { return (constant T*)p; }
 template <typename T, typename U> inline device T* pointer_cast(U address) { return (device T*)address; }
 
+template <typename To, typename From> inline To copy_bytes(To to, From from, ulong size) {
+    for (ulong i = 0; i < size; ++i) pointer_cast<uchar>(to)[i] = pointer_cast<const uchar>(from)[i];
+    return to;
+}
+template <typename To> inline To set_bytes(To to, int value, ulong size) {
+    for (ulong i = 0; i < size; ++i) pointer_cast<uchar>(to)[i] = uchar(value);
+    return to;
+}
+template <typename T> inline void swap(thread T& a, thread T& b) { const T old = a; a = b; b = old; }
+template <typename T> inline void swap(device T& a, device T& b) { const T old = a; a = b; b = old; }
+template <typename T> inline void swap(threadgroup T& a, threadgroup T& b) { const T old = a; a = b; b = old; }
+
 // row_of<T, 3, 4>::type is T[3][4], and cudaport_rows points to such arrays.
 template <typename T, int... Sizes> struct row_of { typedef T type; };
 template <typename T, int First, int... Sizes> struct row_of<T, First, Sizes...> {
@@ -126,7 +138,16 @@ CUDAPORT_VECTOR(float, float, 8, 16)
 #define float8 cuda_float8
 #define float16 cuda_float16
 
+#undef NULL
+#define NULL nullptr
+#define memcpy cudaport::copy_bytes
+#define memset cudaport::set_bytes
+struct dim3 {
+    uint x, y, z;
+    dim3(uint x = 1, uint y = 1, uint z = 1) : x(x), y(y), z(z) {}
+};
 typedef long clock_t;
+#define ssize_t long
 #define intptr_t long
 #define uintptr_t ulong
 #define INT64_C(x) x##l
@@ -151,9 +172,6 @@ using metal::isinf;
 using metal::isnan;
 using metal::max;
 using metal::min;
-template <typename T> inline void swap(thread T& a, thread T& b) { const T old = a; a = b; b = old; }
-template <typename T> inline void swap(device T& a, device T& b) { const T old = a; a = b; b = old; }
-template <typename T> inline void swap(threadgroup T& a, threadgroup T& b) { const T old = a; a = b; b = old; }
 
 #define CUDAPORT_MATH1(name) \
     inline float name(float x) { return metal::name(x); } \
@@ -406,13 +424,20 @@ CUDAPORT_MORE_ATOMICS(device)
 CUDAPORT_MORE_ATOMICS(threadgroup)
 CUDAPORT_UNTIL_UNCHANGED(threadgroup, float, atomicAdd, old + value)
 // 64 bits in two halves: the sum is right once all threads are done, but the old value is not known.
+#define CUDAPORT_LONG_BITS(memory, name) \
+    inline void name(memory ulong* p, ulong value) { \
+        name((memory uint*)p, uint(value)); \
+        name((memory uint*)p + 1, uint(value >> 32)); \
+    } \
+    inline void name(memory long* p, long value) { name((memory ulong*)p, ulong(value)); }
 #define CUDAPORT_LONG_ATOMICS(memory) \
     inline void atomicAdd(memory ulong* p, ulong value) { \
         const uint low = uint(value), old = atomicAdd((memory uint*)p, low); \
         atomicAdd((memory uint*)p + 1, uint(value >> 32) + uint(old + low < old)); \
     } \
     inline void atomicAdd(memory long* p, long value) { atomicAdd((memory ulong*)p, ulong(value)); } \
-    inline void atomicSub(memory ulong* p, ulong value) { atomicAdd(p, 0 - value); }
+    inline void atomicSub(memory ulong* p, ulong value) { atomicAdd(p, 0 - value); } \
+    CUDAPORT_LONG_BITS(memory, atomicAnd) CUDAPORT_LONG_BITS(memory, atomicOr) CUDAPORT_LONG_BITS(memory, atomicXor)
 CUDAPORT_LONG_ATOMICS(device)
 CUDAPORT_LONG_ATOMICS(threadgroup)
 

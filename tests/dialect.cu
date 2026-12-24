@@ -16,8 +16,17 @@ BOTH REAL area(REAL r) { return r * r * M_PI; }
 __device__ int put(const int *__restrict__ from, volatile int *to, int i) { to[i] = from[i]; return to[i]; }
 __device__ void add_to(int& sum, const int value) { sum += value; }
 struct Copied { int v; HD Copied(int v) : v(v) {} HD Copied(const Copied& other) : v(other.v + 1) {} };
+struct Total { int sum; HD Total& operator+=(int x) { sum += x; return *this; } HD int& get() { int& same = sum; same += 0; return sum; } };
+#define EXTRA
+#define LAUNCH(kernel, count, ...) kernel<<<1, count>>>(__VA_ARGS__)
 namespace {
-__global__ void dialect(REAL *__restrict__ out, const REAL *in, Row *rows, std::size_t n) {
+__global__ void dialect(REAL *__restrict__ out, const REAL *in, Row *rows, std::size_t n
+#ifdef EXTRA
+                        , struct Pair_ *last
+#else
+                        , this_is_not_there
+#endif
+                        ) {
     __shared__ int block[COUNT];
     __shared__ Pair pairs[WIDTH];
     const std::uint32_t i = threadIdx.x;
@@ -33,7 +42,15 @@ __global__ void dialect(REAL *__restrict__ out, const REAL *in, Row *rows, std::
     __syncthreads();
     if (i == 0) add_to(block[0], 100);
     __syncthreads();
-    constexpr float quarter = 3.14159265358979 / 4;
+    if (i == 0) {
+        Total total = {0};
+        (total += 3) += 4;
+        Pair mine;
+        memcpy(&mine, pairs, sizeof(mine));
+        last->a = mine.a + total.get();
+        last->b = NULL == last ? 0 : 1;
+    }
+    static constexpr float quarter = 3.14159265358979 / 4;
     const Pair pair = pairs[i % WIDTH];
     out[i] = *x + area(1) + quarter + pair.a * pair.b + *cell + start[1];
     Copied one(5), two(one);
@@ -47,13 +64,16 @@ int main() {
     Row *rows, cells[HEIGHT];
     cudaMalloc(&in, sizeof numbers); cudaMalloc(&out, sizeof got); cudaMalloc(&scaled, sizeof more); cudaMalloc(&rows, sizeof cells);
     cudaMemcpy(in, numbers, sizeof numbers, cudaMemcpyHostToDevice);
-    dialect<<<1, COUNT>>>(out, in, rows, COUNT);
+    Pair *last, end;
+    cudaMalloc(&last, sizeof end);
+    LAUNCH(dialect, COUNT, out, in, rows, COUNT, last);
+    cudaMemcpy(&end, last, sizeof end, cudaMemcpyDeviceToHost);
     float scale = 3, shift = 1;
     thrust::transform(thrust::device, in, in + COUNT, scaled, [=] __device__(float v) { float w = v * scale; return w + shift; });
     cudaMemcpy(got, out, sizeof got, cudaMemcpyDeviceToHost);
     cudaMemcpy(more, scaled, sizeof more, cudaMemcpyDeviceToHost);
     cudaMemcpy(cells, rows, sizeof cells, cudaMemcpyDeviceToHost);
-    int wrong = 0;
+    int wrong = end.a != 9 || end.b != 1;
     for (int i = 0; i < COUNT; i++) {
         const float want = i + 3.14159265f * 1.25f + 6 + (i ? i : 100) + 1;
         const int cell = 3478 + min(i, 3), found = cells[i / WIDTH][i % WIDTH];

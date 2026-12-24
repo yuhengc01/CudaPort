@@ -39,15 +39,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Compare the GPU with the CPU in some random programs
-        run: benchmark/run.py random --count 15 --jobs 3 --memory 3000
-      - name: Compare ways to call the functions for double precision
-        run: |
-          try() { echo "== $1"; time benchmark/run.py random --count 1 --seed 21 --out "$1" --memory 3000 --seconds 90 | head -1 || true
-                  time ./cudaport tests/double.cu -o "$1/double"; for i in 1 2 3; do CUDAPORT_TRACE=1 "$1/double" 2>&1 | grep -E "ran on|double:"; done; }
-          try called
-          sed -i '' 's/^#define CUDAPORT_CALL_BASIC .*/#define CUDAPORT_CALL_BASIC __attribute__((noinline))/' runtime/double.metal; try all_called
-          sed -i '' 's/^#define CUDAPORT_CALL\(.*\) .*/#define CUDAPORT_CALL\1 inline/' runtime/double.metal; grep "define CUDAPORT_CALL" runtime/double.metal; try pasted
-          git checkout runtime
+        run: benchmark/run.py random --count 15 --seed 10 --jobs 3 --memory 3000
       - name: Make sure that the comparison notices small mistakes
         run: |
           cp -R . ../broken && cd ../broken && rm -rf benchmark/results

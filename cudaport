@@ -42,7 +42,9 @@ VECTOR_TYPES = {f"{base}{n}" for base in "char uchar short ushort int uint long 
                 for n in (1, 2, 3, 4)}
 BUILTIN_TYPES = VECTOR_TYPES | set(
     "void bool char short int long float unsigned signed size_t int8_t uint8_t int16_t uint16_t "
-    "int32_t uint32_t int64_t uint64_t uchar ushort uint ulong double double_cuda clock_t ptrdiff_t intptr_t uintptr_t".split())
+    "int32_t uint32_t int64_t uint64_t uchar ushort uint ulong double double_cuda clock_t ptrdiff_t intptr_t uintptr_t "
+    "ssize_t dim3".split())
+HALF_TYPES = set("half_cuda __half half2 __half2 half4 __half4 nv_bfloat16 __nv_bfloat16 nv_bfloat162 __nv_bfloat162".split())
 TYPE_WORDS = {"struct", "class", "union", "enum", "typedef"}
 HOST_ONLY = {"std", "virtual", "FILE", "new", "delete", "__global__"}  # Signs that a type is not for the GPU.
 ATTRIBUTES = {"alignas", "__align__", "__attribute__", "__launch_bounds__"}
@@ -57,7 +59,7 @@ DOUBLE_NAMES = {"M_E": 2.718281828459045, "M_LOG2E": 1.4426950408889634, "M_LOG1
                 "M_SQRT1_2": 0.7071067811865476, "DBL_MAX": 1.7976931348623157e308, "DBL_MIN": 2.2250738585072014e-308,
                 "DBL_EPSILON": 2.220446049250313e-16}
 # What device code uses from std and what does not need its name; the rest is in Metal's own namespace.
-STD_NAMES = {"size_t", "ptrdiff_t", "min", "max", "abs", "swap", "isnan", "isinf", "isfinite", "signbit"} | {
+STD_NAMES = {"size_t", "ptrdiff_t", "min", "max", "abs", "isnan", "isinf", "isfinite", "signbit"} | {
     f"{sign}int{bits}_t" for sign in ("", "u") for bits in (8, 16, 32, 64)} | {
     name + single for single in ("", "f") for name in (
         "acos acosh asin asinh atan atan2 atanh cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax "
@@ -433,6 +435,9 @@ def to_metal(tokens, types, in_function=False):
                 out.append(f"({to_metal(tokens[start:end], types, in_function)})")
             i = start if end is None else end
             continue
+        if t.text == "static" and in_function:  # Only constants and __shared__ can be static in device code.
+            i += 1
+            continue
         if t.text == "constexpr" and in_function:  # Metal cannot calculate with doubles before the program runs.
             end = value_end(tokens, i) or i
             doubles = any(is_double(x) or x.text in DOUBLE_NAMES or x.text == "double_cuda" for x in tokens[i:end])
@@ -440,7 +445,7 @@ def to_metal(tokens, types, in_function=False):
             i += 1
             continue
         if t.text == "std" and next_solid(tokens, i + 1) == i + 1 and text(tokens[i + 1:i + 3]) == "::":
-            out.append("" if tokens[i + 3].text in STD_NAMES else "metal::")
+            out.append("" if tokens[i + 3].text in STD_NAMES else "cudaport::" if tokens[i + 3].text == "swap" else "metal::")
             i += 3
             continue
         if t.kind != "word" or t.text not in type_words:
@@ -458,8 +463,13 @@ def to_metal(tokens, types, in_function=False):
         if end < len(tokens) and tokens[end].text == "&":
             name = next_solid(tokens, end + 1)
             equals = next_solid(tokens, name + 1)
-            if in_function and equals < len(tokens) and tokens[name].kind == "word" and tokens[equals].text == "=":
-                stop = value_end(tokens, equals + 1)
+            after = tokens[equals].text if equals < len(tokens) else ""
+            stop = value_end(tokens, equals + 1) if after == "=" and tokens[name].kind == "word" else None
+            if not in_function and (after == "(" or tokens[name:name + 1] and tokens[name].text == "operator"):
+                out.append(f"thread {run}")  # What a method returns.
+                i = end
+                continue
+            if after == "=" and tokens[name].kind == "word" and (in_function or stop is not None):
                 if stop is None or tokens[stop].text != ";":
                     raise Refused(t, "declare one reference variable at a time in device code")
                 value = to_metal(tokens[equals + 1:stop], types, True)
@@ -861,6 +871,8 @@ class Context:
 def dynamic_shared(tokens, types):
     """'int name[]' without a size: the memory whose size is the third part of <<<grid, block, size>>>."""
     words = solid(tokens)
+    if words[0].text in ATTRIBUTES:
+        words = words[closing(words, 1) + 1:]
     if [t.text for t in words[-2:]] != ["[", "]"] or any(t.text in ("[", ",") for t in words[:-2]):
         raise Refused(words[0], "cannot read this dynamically sized __shared__ array")
     kind = to_metal(spaced(words[:-3]), types).strip()
@@ -1141,9 +1153,53 @@ def follow(pending, items, named):
     return needed
 
 
+def without_struct(item, types):
+    """'struct A* a' as 'A* a', which C++ reads the same way."""
+    if item.kind not in ("kernel", "function", "type") or (item.front[:1] == ["typedef"] and item.about.opener != "{"):
+        return item
+    tokens = []
+    for i, t in enumerate(item.tokens):
+        name = next_solid(item.tokens, i + 1)
+        after = next_solid(item.tokens, name + 1)
+        if t.text in ("struct", "union", "enum") and after < len(item.tokens) and item.tokens[name].text in types and \
+                item.tokens[after].text not in ("{", ":", ";"):
+            continue
+        tokens.append(t)
+    return Item(tokens) if len(tokens) < len(item.tokens) else item
+
+
+def settle_conditions(item, defined):
+    """Decide the #ifdefs between a kernel's parameters, because a launch has to know them."""
+    if item.kind != "kernel":
+        return item
+    start = item.about.at
+    end = closing(item.tokens, start)
+    if not any(t.kind == "directive" for t in item.tokens[start:end]):
+        return item
+    kept, on = [], []
+    for t in item.tokens[start:end]:
+        if t.kind != "directive":
+            kept += [t] if all(on) else []
+            continue
+        found = re.match(r"#\s*(ifdef|ifndef|if\s+defined|if\s*!\s*defined|else|endif)\b[\s(]*(\w*)[\s)]*(//.*|/\*.*)?$", t.text)
+        if not found:
+            raise Refused(t, "this condition between a kernel's parameters is not supported yet; use #ifdef")
+        if found[1] == "endif":
+            on.pop()
+        elif found[1] == "else":
+            on[-1] = not on[-1]
+        else:
+            on.append((found[2] in defined) != ("n" in found[1][2:3] or "!" in found[1]))
+    return Item(item.tokens[:start] + kept + item.tokens[end:])
+
+
 def translate(path, folders, defines):
     """Return the C++ host program for one .cu file, with its Metal kernels embedded."""
     items = Reader(folders).read(path)
+    own_types = {name for item in items for name in item.type_names}
+    defined = {name for item in items if item.kind == "directive" for name in item.names} | {d.split("=")[0] for d in defines}
+    items = [settle_conditions(without_struct(item, own_types), defined) for item in items]
+    halves = any(item.kind == "directive" and re.match(r'#\s*include\s*[<"]cuda_[bf][fp]16\.h', item.directive) for item in items)
     kernels, spaces = {}, []
     for i, item in enumerate(items):
         if item.kind == "close" and spaces:
@@ -1168,6 +1224,7 @@ def translate(path, folders, defines):
     needed, maybe = used_by_kernels(items, kernels, lambdas.values())
     needed |= set(maybe)
     types = BUILTIN_TYPES | {metal_name(name) for i in needed if items[i].kind == "type" for name in items[i].type_names}
+    types |= HALF_TYPES if halves else set()
     macros = [items[i].directive for i in sorted(needed) if items[i].kind == "directive"]
     for macro in [f"#define {d.replace('=', ' ', 1)}" for d in defines if "=" in d] + macros:
         define = re.match(r"#\s*define\s+(\w+)[ \t]+([\w \t]+?)\s*(//.*|/\*.*)?$", macro)  # Such as '#define REAL float'.
@@ -1194,6 +1251,7 @@ def translate(path, folders, defines):
         print(f"{first.file}:{first.line}: note: double precision works, but slowly, because Apple GPUs do not have it; "
               f"{advice} where single precision is enough", file=sys.stderr)
     metal += [f"#define {metal_name(d).replace('=', ' ', 1) if '=' in d else d + ' 1'}\n" for d in defines]
+    metal += [(RUNTIME / name).read_text() for name in ("half_functions.h", "half.metal") if halves]
     own_spaces = {t.text for item in items if item.kind == "open" for t in item.solid[1:] if t.kind == "word"}
     host, tags, position, spaces, namespaces = [], [], None, [], []
     for i, item in enumerate(items):
@@ -1201,6 +1259,10 @@ def translate(path, folders, defines):
         if item.kind == "directive":
             if i in needed or re.match(r"#\s*(if|ifdef|ifndef|elif|else|endif|undef)\b", item.directive):
                 metal.append("\n" + re.sub(r"\blong\s+long\b", "long", context.in_macro(metal_name(item.directive))) + "\n")
+            define = re.match(r"#\s*define\s+\w+(\([^)]*\))?", item.directive)
+            if define and "<<<" in item.directive:
+                code = code.replace(item.directive, define.group() + to_host(
+                    [t._replace(line=item.line) for t in tokenize(item.directive[define.end():], item.file)], lambdas))
             if item.line == 0:  # Added by us, so not a line of any file.
                 host.append(f"\n{code}\n")
                 position = None

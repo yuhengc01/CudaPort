@@ -52,6 +52,11 @@ struct dim3 {
     constexpr dim3(unsigned int x = 1, unsigned int y = 1, unsigned int z = 1) : x(x), y(y), z(z) {}
 };
 
+#ifdef __CUDACC__  // Methods of structs may mention these. Only kernels have them, so using them on the CPU does not link.
+extern const uint3 blockIdx, threadIdx;
+extern const dim3 blockDim, gridDim;
+#endif
+
 // All streams share one queue, in the order of the calls. CUDA allows that order too, so results are the same.
 typedef struct CUstream_st* cudaStream_t;
 #define cudaStreamLegacy ((cudaStream_t)1)
@@ -201,6 +206,21 @@ template <typename Kernel>
 cudaError_t cudaFuncSetAttribute(Kernel, cudaFuncAttribute, int) {  // Launches check the real limits.
     return cudaSuccess;
 }
+struct cudaFuncAttributes {
+    int binaryVersion, cacheModeCA, constSizeBytes, localSizeBytes, maxThreadsPerBlock, numRegs, ptxVersion, sharedSizeBytes;
+    int preferredShmemCarveout, maxDynamicSharedSizeBytes;
+};
+template <typename Kernel> cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* attributes, Kernel) {
+    *attributes = {};  // Metal does not tell the sizes, so they stay 0.
+    attributes->maxThreadsPerBlock = 1024;
+    return cudaSuccess;
+}
+enum cudaComputeMode {
+    cudaComputeModeDefault = 0,
+    cudaComputeModeExclusive = 1,
+    cudaComputeModeProhibited = 2,
+    cudaComputeModeExclusiveProcess = 3,
+};
 // Metal manages its caches by itself.
 enum cudaFuncCache { cudaFuncCachePreferNone = 0, cudaFuncCachePreferShared = 1, cudaFuncCachePreferL1 = 2, cudaFuncCachePreferEqual = 3 };
 template <typename Kernel> cudaError_t cudaFuncSetCacheConfig(Kernel, cudaFuncCache) { return cudaSuccess; }

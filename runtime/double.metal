@@ -3,7 +3,6 @@
 // functions use 64-bit fixed-point numbers inside, and are at most 4 units in the last place away.
 // These stay functions of their own: pasted in everywhere, they make kernels too large for Metal's compiler.
 #define CUDAPORT_CALL __attribute__((noinline))
-#define CUDAPORT_CALL_BASIC inline
 struct double_cuda;
 namespace cudaport {
 constant ulong f64_infinity = 0x7ff0000000000000ul, f64_nan = 0x7ff8000000000000ul, f64_sign = 0x8000000000000000ul;
@@ -14,7 +13,7 @@ inline ulong shift_right(ulong f, int by) {  // Lost bits stay visible in the la
 }
 
 // The double nearest to f * 2^(e - 1085). Ties go to the even one.
-CUDAPORT_CALL_BASIC ulong round_f64(ulong sign, int e, ulong f) {
+CUDAPORT_CALL ulong round_f64(ulong sign, int e, ulong f) {
     if (f == 0) return sign;
     const int lead = metal::clz(f);
     if (lead == 0) {
@@ -47,7 +46,7 @@ inline parts take_apart(ulong x) {
     return {f << (lead - 1), 12 - lead};
 }
 
-CUDAPORT_CALL_BASIC ulong add_f64(ulong a, ulong b) {
+CUDAPORT_CALL ulong add_f64(ulong a, ulong b) {
     if ((a & ~f64_sign) < (b & ~f64_sign)) {
         const ulong t = a;
         a = b;
@@ -65,7 +64,7 @@ CUDAPORT_CALL_BASIC ulong add_f64(ulong a, ulong b) {
     return f == 0 ? (subtract ? 0 : sign) : round_f64(sign, ea, f);
 }
 
-CUDAPORT_CALL_BASIC ulong mul_f64(ulong a, ulong b) {
+CUDAPORT_CALL ulong mul_f64(ulong a, ulong b) {
     const ulong sign = (a ^ b) & f64_sign, ma = a & ~f64_sign, mb = b & ~f64_sign;
     if (ma >= f64_infinity || mb >= f64_infinity)
         return ma > f64_infinity || mb > f64_infinity || ma == 0 || mb == 0 ? f64_nan : sign | f64_infinity;
@@ -186,7 +185,7 @@ CUDAPORT_CALL ulong fma_f64(ulong a, ulong b, ulong c) {
 }
 
 // Conversions
-CUDAPORT_CALL_BASIC ulong from_ulong(ulong x, ulong sign) {
+CUDAPORT_CALL ulong from_ulong(ulong x, ulong sign) {
     return round_f64(sign, 1085, x);
 }
 inline ulong from_float(float x) {
@@ -224,7 +223,7 @@ inline long to_long(ulong x, ulong most) {  // Too large numbers become the larg
     if ((x & ~f64_sign) > f64_infinity) return 0;
     return x >> 63 ? long(0 - whole_part(x, most + 1)) : long(whole_part(x, most));
 }
-CUDAPORT_CALL_BASIC ulong to_ulong(ulong x, ulong most) {
+CUDAPORT_CALL ulong to_ulong(ulong x, ulong most) {
     return x >> 63 || x > f64_infinity ? 0 : whole_part(x, most);
 }
 }  // namespace cudaport
@@ -307,6 +306,11 @@ CUDAPORT_VECTOR(double_cuda, double, 16, 16)
 
 inline bool isnan(double_cuda x) { return (x.bits & ~cudaport::f64_sign) > cudaport::f64_infinity; }
 inline bool isinf(double_cuda x) { return (x.bits & ~cudaport::f64_sign) == cudaport::f64_infinity; }
+inline int __double2hiint(double_cuda x) { return int(x.bits >> 32); }
+inline int __double2loint(double_cuda x) { return int(x.bits); }
+inline double_cuda __hiloint2double(int high, int low) { return CUDAPORT_F64((ulong(uint(high)) << 32) | uint(low)); }
+inline long __double_as_longlong(double_cuda x) { return long(x.bits); }
+inline double_cuda __longlong_as_double(long x) { return CUDAPORT_F64(ulong(x)); }
 inline bool isfinite(double_cuda x) { return (x.bits & ~cudaport::f64_sign) < cudaport::f64_infinity; }
 inline bool signbit(double_cuda x) { return x.bits >> 63; }
 namespace cudaport {

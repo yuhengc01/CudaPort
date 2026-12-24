@@ -58,6 +58,10 @@ struct Metal {
         text = text.substr(text.rfind("[T = ") + 5);
         text.pop_back();
         for (const auto& [from, to] : {std::pair<std::string, std::string>{"(anonymous namespace)::", ""},
+                                       {"cudaport::SmallPair<cudaport::HalfBits>", "__half2"},
+                                       {"cudaport::SmallPair<cudaport::BfloatBits>", "__nv_bfloat162"},
+                                       {"cudaport::Small<cudaport::HalfBits>", "__half"},
+                                       {"cudaport::Small<cudaport::BfloatBits>", "__nv_bfloat16"},
                                        {"long long", "long"}})
             for (size_t at; (at = text.find(from)) != std::string::npos;) text.replace(at, from.size(), to);
         return text;
