@@ -56,13 +56,14 @@ jobs:
         with:
           name: random
           path: benchmark/results/random*
-  freeze:  # Temporary: does the thread that hands back its turn keep that to itself?
+  freeze:  # Temporary: does drawing freeze a GPU whose threads wait for each other?
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
-    runs-on: macos-26
-    timeout-minutes: 20
+        mac: [macos-15, macos-26]
+        draw: [nothing, often]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,6 +71,43 @@ jobs:
       - name: Count
         run: |
           set +e
+          cat > draw.swift <<'E'
+          import Foundation
+          import Metal
+          let gpu = MTLCreateSystemDefaultDevice()!, queue = gpu.makeCommandQueue()!
+          let size = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1920, height: 1080, mipmapped: false)
+          size.usage = [.renderTarget]
+          size.storageMode = .private
+          let picture = gpu.makeTexture(descriptor: size)!
+          let code = try! gpu.makeLibrary(source: """
+          #include <metal_stdlib>
+          using namespace metal;
+          vertex float4 corner(uint i [[vertex_id]]) { return float4(float(i % 2) * 4 - 1, float(i / 2) * 4 - 1, 0, 1); }
+          fragment float4 color(float4 p [[position]]) { return sin(p); }
+          """, options: nil)
+          let how = MTLRenderPipelineDescriptor()
+          how.vertexFunction = code.makeFunction(name: "corner")
+          how.fragmentFunction = code.makeFunction(name: "color")
+          how.colorAttachments[0].pixelFormat = .bgra8Unorm
+          let pipeline = try! gpu.makeRenderPipelineState(descriptor: how)
+          var drawn = 0, failed = 0
+          while !FileManager.default.fileExists(atPath: "stop") {
+              let pass = MTLRenderPassDescriptor()
+              pass.colorAttachments[0].texture = picture
+              pass.colorAttachments[0].loadAction = .clear
+              pass.colorAttachments[0].storeAction = .store
+              let work = queue.makeCommandBuffer()!, encoder = work.makeRenderCommandEncoder(descriptor: pass)!
+              encoder.setRenderPipelineState(pipeline)
+              encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+              encoder.endEncoding()
+              work.commit()
+              work.waitUntilCompleted()
+              drawn += 1
+              if work.error != nil { failed += 1 }
+              usleep(50_000)
+          }
+          print("drawn", drawn, "times,", failed, "failed")
+          E
           cat > freeze.cu <<'E'
           #include <cuda_runtime.h>
           #include <chrono>
@@ -80,53 +118,66 @@ jobs:
               atomicAdd(sum, 0.25 * i);
               atomicAdd(&sum[1 + i % 7], 1.0);
           }
+          __global__ void loops(float* most, unsigned int* around, int count) {
+              const int i = blockIdx.x * blockDim.x + threadIdx.x;
+              if (i >= count) return;
+              atomicMax(most, float(i * 7919 % count));
+              atomicInc(around, 9);
+          }
           int main() {
               const int count = 100000;
-              static double sum[8];
+              static double sum[10];
               double* gpu;
               cudaMalloc(&gpu, sizeof sum);
-              for (int turn = 0; turn < 60; turn++) {
+              for (int turn = 0; turn < 40; turn++) {
                   cudaMemset(gpu, 0, sizeof sum);
                   cudaDeviceSynchronize();
                   const auto start = std::chrono::steady_clock::now();
-                  doubles<<<(count + 255) / 256, 256>>>(gpu, count);
+                  if (turn % 2) doubles<<<(count + 255) / 256, 256>>>(gpu, count);
+                  else loops<<<(count + 255) / 256, 256>>>((float*)(gpu + 8), (unsigned int*)(gpu + 9), count);
                   const cudaError_t error = cudaDeviceSynchronize();
                   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                   cudaMemcpy(sum, gpu, sizeof sum, cudaMemcpyDeviceToHost);
-                  const bool right = sum[0] == 0.25 * count * (count - 1.0) / 2;
-                  std::printf("%s %d %.1f\n", error ? "FROZE" : right ? "fine" : "WRONG", turn, ms);
+                  double counted = 0;
+                  for (int i = 1; i < 8; i++) counted += sum[i];
+                  const bool right = turn % 2 ? sum[0] == 0.25 * count * (count - 1.0) / 2 && counted == count
+                                              : *(float*)(sum + 8) == count - 1 && *(unsigned int*)(sum + 9) == count % 10;
+                  std::printf("%s %s %.1f turn %d: %.9f of the sum, counted %.0f, most %.0f, around %u\n", error ? "FROZE" : right ? "fine" : "WRONG",
+                              turn % 2 ? "doubles" : "loops", ms, turn, sum[0] / (0.25 * count * (count - 1.0) / 2), counted,
+                              *(float*)(sum + 8), *(unsigned int*)(sum + 9));
                   if (error) return 1;
               }
           }
           E
           cat > patch.py <<'E'
-          import sys
           s = open("runtime/double.metal").read()
-          last = "metal::atomic_exchange_explicit(half_of + 1, after.y, metal::memory_order_relaxed);"
-          assert s.count(last) == 1
-          new = {"now": last, "one_number": last, "fence": last + " __threadfence();", "used": "volatile uint kept = " + last}[sys.argv[1]]
-          open("runtime/double.metal", "w").write(s.replace(last, new))
-          if sys.argv[1] == "one_number":
-              s = open("freeze.cu").read()
-              assert s.count("&sum[1 + i % 7]") == 1
-              open("freeze.cu", "w").write(s.replace("&sum[1 + i % 7]", "sum").replace("/ 2;", "/ 2 + count;"))
+          a = "                if (before.y == taken) cudaport::pause(turns);\n"
+          b = "    uint turns = 8;\n    while (!metal::simd_all(done)) {\n        if (!done && cudaport::with_first(ulong(p))) {\n            volatile uint one = 1;"
+          assert s.count(a) == 1 and s.count(b) == 1
+          s = s.replace(b, b.replace("uint turns = 8;", "uint turns = 8, tried = 0;"))
+          s = s.replace(a, "                if (before.y == taken) cudaport::pause(turns);\n                if (++tried > 1000) break;  // Gives up, only to see whether that prevents the freeze.\n")
+          open("runtime/double.metal", "w").write(s)
           E
           ./cudaport examples/vector_add.cu -o vector_add
-          for name in now one_number fence used; do
+          swiftc -O draw.swift -o draw || exit 1
+          for name in now gives_up; do
             mkdir "$RUNNER_TEMP/$name" && cp -R cudaport runtime freeze.cu patch.py "$RUNNER_TEMP/$name" || exit 1
-            (cd "$RUNNER_TEMP/$name" && python3 patch.py $name && ./cudaport freeze.cu -o freeze) || exit 1
+            (cd "$RUNNER_TEMP/$name" && { [ $name = now ] || python3 patch.py; } && ./cudaport freeze.cu -o freeze) || exit 1
           done
+          if [ ${{ matrix.draw }} = often ]; then ./draw > drawn.txt 2>&1 & fi
           start=$(date +%s); gone=0
-          while [ $(($(date +%s) - start)) -lt 600 ] && [ $gone -lt 5 ]; do
-            for name in now one_number fence used; do
+          while [ $(($(date +%s) - start)) -lt 420 ] && [ $gone -lt 8 ]; do
+            for name in now gives_up; do
               if "$RUNNER_TEMP/$name/freeze" > one.txt 2> error.txt; then gone=0; else
                 echo "after $(($(date +%s) - start)) s: $name $(tail -1 one.txt) | $(tail -1 error.txt)"
                 gone=$((gone + 1)); sleep 3; ./vector_add > /dev/null 2>&1 || echo "the GPU is still gone"
               fi
+              grep WRONG one.txt | head -2 | sed "s/^/after $(($(date +%s) - start)) s: $name /"
               cat one.txt >> $name.txt
             done
           done
-          for name in now one_number fence used; do
-            sort -k3 -n $name.txt > sorted.txt; n=$(wc -l < sorted.txt)
-            echo "RESULT $name: $(grep -c FROZE sorted.txt) of $((n)) froze, $(grep -c WRONG sorted.txt) wrong; middle $(sed -n "$((n / 2))p" sorted.txt | cut -d' ' -f3) ms; slowest fine ones $(grep fine sorted.txt | tail -4 | cut -d' ' -f3 | tr '\n' ' ')"
-          done
+          touch stop; sleep 1; cat drawn.txt
+          for name in now gives_up; do for kind in doubles loops; do
+            grep " $kind " $name.txt | sort -k3 -n > sorted.txt; n=$(wc -l < sorted.txt)
+            echo "RESULT ${{ matrix.mac }} drawing ${{ matrix.draw }}, $name, $kind: $(grep -c FROZE sorted.txt) of $((n)) froze, $(grep -c WRONG sorted.txt) wrong; middle $(sed -n "$((n / 2))p" sorted.txt | cut -d' ' -f3) ms; slowest fine ones $(grep fine sorted.txt | tail -4 | cut -d' ' -f3 | tr '\n' ' ')"
+          done; done
