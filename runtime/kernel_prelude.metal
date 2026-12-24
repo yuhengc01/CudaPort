@@ -406,6 +406,31 @@ inline void __threadfence() {
     metal::atomic_thread_fence(CUDAPORT_ALL_MEMORY, metal::memory_order_seq_cst, metal::thread_scope_device);
 }
 inline void __threadfence_system() { __threadfence(); }
+namespace cudaport {
+// Volatile pointers: blocks that run at the same time only see each other's values with a fence before reading and
+// after writing. Without them, they can wait for each other forever. The threads of one block do not need that.
+template <typename T> struct kept_value {
+    device volatile T* at;
+    T operator=(T value) { *at = value; __threadfence(); return value; }
+#define CUDAPORT_KEPT(symbol) \
+    T operator symbol##=(T value) { __threadfence(); return *this = T(*at symbol value); }
+    CUDAPORT_KEPT(+) CUDAPORT_KEPT(-) CUDAPORT_KEPT(*) CUDAPORT_KEPT(/) CUDAPORT_KEPT(%)
+    CUDAPORT_KEPT(&) CUDAPORT_KEPT(|) CUDAPORT_KEPT(^) CUDAPORT_KEPT(<<) CUDAPORT_KEPT(>>)
+#undef CUDAPORT_KEPT
+};
+template <typename T> struct kept_pointer {
+    device volatile T* at;
+    kept_value<T> operator[](long i) const { return {at + i}; }
+    kept_value<T> operator*() const { return {at}; }
+};
+template <typename T> inline device volatile T* fresh(device volatile T* p) { __threadfence(); return p; }
+template <typename T> inline kept_pointer<T> kept(device volatile T* p) { return {p}; }
+#define CUDAPORT_VOLATILE(memory) \
+    template <typename T> inline memory volatile T* fresh(memory volatile T* p) { return p; } \
+    template <typename T> inline memory volatile T* kept(memory volatile T* p) { return p; }
+CUDAPORT_VOLATILE(thread)
+CUDAPORT_VOLATILE(threadgroup)
+}  // namespace cudaport
 inline void __threadfence_block() {
     metal::atomic_thread_fence(CUDAPORT_ALL_MEMORY, metal::memory_order_seq_cst, metal::thread_scope_threadgroup);
 }
