@@ -25,7 +25,7 @@ struct State {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
     const bool trace = std::getenv("CUDAPORT_TRACE");
-    id<MTLResidencySet> resident;  // Every allocation, so kernels can follow any pointer.
+    id<MTLResidencySet> resident;  // Every allocation, so kernels can follow any pointer. Virtual Macs have none.
     std::map<uint64_t, id<MTLBuffer>> buffers;  // By GPU address.
     std::vector<id<MTLBuffer>> freed;  // The GPU may still be using these.
     size_t freed_size = 0;
@@ -207,7 +207,7 @@ bool variable_addresses(const cudaport::Module& module, std::vector<void*>& addr
 cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, size_t count) {
     @autoreleasepool {
         State& s = state();
-        if (!s.resident) return cudaErrorNoDevice;
+        if (!s.device) return cudaErrorNoDevice;
         std::vector<void*> variables;
         if (!variable_addresses(module, variables)) return cudaErrorMemoryAllocation;
         std::vector<id<MTLComputePipelineState>> pipelines;
@@ -229,6 +229,9 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
             if (s.submissions) [s.open encodeWaitForEvent:s.order value:s.submissions];
             s.encoder = [s.open computeCommandEncoder];
         }
+        if (!s.resident)
+            for (const auto& [address, buffer] : s.buffers)
+                [s.encoder useResource:buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         for (size_t i = 0; i < count; ++i) {
             const dim3 g = steps[i].grid, b = steps[i].block;
             [s.encoder setComputePipelineState:pipelines[i]];
@@ -279,7 +282,7 @@ static cudaError_t give_memory(void** pointer, size_t size, bool shared) {
     if (!pointer) return report(cudaErrorInvalidValue);
     *pointer = nullptr;
     if (size == 0) return cudaSuccess;
-    if (!state().resident) return report(cudaErrorNoDevice);
+    if (!state().device) return report(cudaErrorNoDevice);
     std::lock_guard<std::mutex> hold(state().lock);
     *pointer = allocate(size, shared);
     return *pointer ? cudaSuccess : report(cudaErrorMemoryAllocation);
@@ -543,7 +546,7 @@ const char* cudaGetErrorString(cudaError_t error) {
         case cudaErrorNotReady: return "device not ready";
         case cudaErrorNotSupported: return "operation not supported";
         case cudaErrorUnknown: return "unknown error";
-        case cudaErrorNoDevice: return "no Metal device with residency sets (macOS 15) is available";
+        case cudaErrorNoDevice: return "no Metal device is available";
         case cudaErrorInvalidKernelImage: return "device kernel image is invalid";
         case cudaErrorInvalidResourceHandle: return "invalid resource handle";
         case cudaErrorLaunchFailure: return "unspecified launch failure";

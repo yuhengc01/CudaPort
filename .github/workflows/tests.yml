@@ -19,6 +19,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Show the Mac
-        run: sw_vers; sysctl -n machdep.cpu.brand_string; system_profiler SPDisplaysDataType | grep -E "Chipset|Metal" || true; clang++ --version | head -1
+        run: |
+          sw_vers; sysctl -n machdep.cpu.brand_string; clang++ --version | head -1
+          swift - <<'E'
+          import Metal
+          let gpu = MTLCreateSystemDefaultDevice()!
+          print(gpu.name, "argument buffers tier", gpu.argumentBuffersSupport.rawValue + 1)
+          for family in [1005, 1006, 1007, 1008, 1009, 2002, 3003, 5001] { print("family", family, gpu.supportsFamily(MTLGPUFamily(rawValue: family)!)) }
+          print("address", gpu.makeBuffer(length: 64)!.gpuAddress, "threadgroup memory", gpu.maxThreadgroupMemoryLength)
+          print("residency sets", (try? gpu.makeResidencySet(descriptor: MTLResidencySetDescriptor())) != nil)
+          E
       - name: Run the tests
         run: tests/run.sh

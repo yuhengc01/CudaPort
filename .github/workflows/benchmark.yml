@@ -5,8 +5,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# It takes long, so a commit has to ask for it with [benchmark] in its message.
 jobs:
   random:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[benchmark]')
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -23,6 +25,7 @@ jobs:
             benchmark/results/*.json
             benchmark/results/random/*.cu
   real:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[benchmark]')
     strategy:
       fail-fast: false
       matrix:
@@ -42,7 +45,7 @@ jobs:
           path: benchmark/results/*.json
   report:
     needs: real
-    if: always()
+    if: always() && needs.real.result != 'skipped'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
