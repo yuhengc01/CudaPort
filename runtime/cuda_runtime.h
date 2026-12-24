@@ -301,7 +301,8 @@ cudaError_t cudaMemcpyFromSymbol(void* to, const T& symbol, size_t size, size_t 
 namespace cudaport {
 struct Module {  // The Metal code of one .cu file.
     const char* source;
-    constexpr explicit Module(const char* source) : source(source) {}
+    bool whole;  // Its launches cannot be split, because blocks may wait for each other.
+    constexpr explicit Module(const char* source, bool whole = false) : source(source), whole(whole) {}
 };
 struct RegisterModule {
     explicit RegisterModule(const Module& module);

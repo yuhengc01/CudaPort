@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -37,7 +37,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and run real programs
-        run: benchmark/run.py real --part ${{ matrix.part }}/4 --jobs 3 --memory 4500 --seconds ${{ contains(github.event.head_commit.message, '[builds]') && '0' || '45' }}
+        run: benchmark/run.py real --part ${{ matrix.part }}/8 --jobs 3 --memory 4500 --seconds ${{ contains(github.event.head_commit.message, '[builds]') && '0' || '45' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

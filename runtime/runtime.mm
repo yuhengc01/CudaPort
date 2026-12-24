@@ -284,7 +284,7 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
             // CUDA may run blocks in any order, so a launch that takes long is split before macOS stops it. The first
             // part of a new kernel only shows how long it takes.
             size[side] = length - done;
-            if (!quick) {
+            if (!quick && !module.whole) {
                 const auto part = s.part.find(kernel);
                 size[side] = std::clamp<uint64_t>((part != s.part.end() ? part->second : slice * length / 64) / slice, 1, size[side]);
             }

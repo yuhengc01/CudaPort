@@ -216,18 +216,25 @@ def real(runner, options):
         code, log = runner.run([program, *about["run"][1:]], folder, options.seconds)
         return {"result": judge(code, log), "code": code, "output": log[:1500] + log[1500:][-1500:]}
 
-    waits = [30, 60]  # A program that hangs the GPU takes it away from the ones after it too, for about a minute.
+    check = runner.build("check", options.programs, [TOOL.parent / "examples" / "vector_add.cu"])[0] if options.seconds else None
+
+    def gpu_works():  # A program that hangs the GPU takes it away from the ones after it too, for a minute or for good.
+        for wait in (0, 15, 30, 60, 60):
+            time.sleep(wait)
+            if runner.run([check], options.programs, 30)[0] == 0:
+                return True
+        return False
+
+    gone = False
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
         for built in pool.map(build, folders):
-            result = attempt(*built)
-            for wait in waits:
-                if result["result"] != "no GPU" and result.get("output", "").strip() != "error: the GPU side did not compile":
-                    break
-                time.sleep(wait)
-                built = built if built[2] else build(built[0])
-                result = attempt(*built)
-            if result["result"] == "no GPU":
-                waits = []  # It does not come back.
+            result = {"result": "no GPU", "code": None, "output": ""} if gone and built[2] else attempt(*built)
+            missing = result["result"] == "no GPU" or result.get("output", "").strip() == "error: the GPU side did not compile"
+            if check and not gone and (missing or result["result"] in ("GPU error", "too slow", "too big")):
+                gone = not gpu_works()
+                if missing and not gone:
+                    built = built if built[2] else build(built[0])
+                    result = attempt(*built)
             if built[2]:
                 built[2].unlink()
             yield built[0].name[:-5], result
