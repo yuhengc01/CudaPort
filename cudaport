@@ -63,9 +63,10 @@ STD_NAMES = {"size_t", "ptrdiff_t", "min", "max", "abs", "isnan", "isinf", "isfi
     f"{sign}int{bits}_t" for sign in ("", "u") for bits in (8, 16, 32, 64)} | {
     name + single for single in ("", "f") for name in (
         "acos acosh asin asinh atan atan2 atanh cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax "
-        "fmin fmod frexp hypot ldexp log log10 log1p log2 lrint lround modf nearbyint pow rint round sin sinh sqrt tan tanh "
+        "fmin fmod frexp hypot ldexp log log10 log1p log2 lrint lround modf nearbyint pow rint round scalbn sin sinh sqrt tan "
+        "tanh "
         "trunc").split()}
-NOT_IN_METAL = {"swap", "common_type", "common_type_t"}  # But in kernel_prelude.metal.
+NOT_IN_METAL = {"swap", "common_type", "common_type_t", "forward", "move"}  # But in kernel_prelude.metal.
 THREAD_WORDS = {"blockIdx", "blockDim", "threadIdx", "gridDim"}
 WARP_FUNCTIONS = {f"__shfl_{how}" for how in ("sync", "xor_sync", "up_sync", "down_sync", "xor", "up", "down")} | {
     "__shfl", "this_thread_block", "coalesced_threads"}

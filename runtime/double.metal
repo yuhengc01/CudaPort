@@ -345,6 +345,8 @@ inline double_cuda max(double_cuda a, double_cuda b) { return fmax(a, b); }
 CUDAPORT_MATH64(copysign)
 CUDAPORT_MATH64(fmin)
 CUDAPORT_MATH64(fmax)
+inline double_cuda fdim(double_cuda x, double_cuda y) { return x <= y ? double_cuda(0) : x - y; }
+CUDAPORT_MATH64(fdim)
 CUDAPORT_MATH64(min)
 CUDAPORT_MATH64(max)
 inline double_cuda trunc(double_cuda x) {
@@ -680,6 +682,52 @@ CUDAPORT_CALL double_cuda tanh(double_cuda x) {
     const double_cuda t = expm1(2 * fabs(x));
     return copysign(t / (t + 2), x);
 }
+CUDAPORT_CALL double_cuda asinh(double_cuda x) {
+    const double_cuda a = fabs(x);
+    if (!(a < 1e9f)) return isfinite(x) ? copysign(log(a) + CUDAPORT_F64(0x3fe62e42fefa39eful), x) : x;
+    return copysign(log1p(a + a * a / (1 + sqrt(a * a + 1))), x);
+}
+CUDAPORT_CALL double_cuda acosh(double_cuda x) {
+    if (x > 1e9f) return log(x) + CUDAPORT_F64(0x3fe62e42fefa39eful);
+    const double_cuda t = x - 1;
+    return x < 1 ? CUDAPORT_F64(cudaport::f64_nan) : log1p(t + sqrt(t * (t + 2)));
+}
+CUDAPORT_CALL double_cuda atanh(double_cuda x) {
+    const double_cuda a = fabs(x);
+    return a > 1 ? CUDAPORT_F64(cudaport::f64_nan) : copysign(log1p(2 * a / (1 - a)) * 0.5f, x);
+}
+inline double_cuda ldexp(double_cuda x, int e) {
+    if (x == 0 || !isfinite(x)) return x;
+    const cudaport::parts p = cudaport::take_apart(x.bits & ~cudaport::f64_sign);
+    return CUDAPORT_F64(cudaport::round_f64(x.bits & cudaport::f64_sign, p.e + metal::clamp(e, -5000, 5000), p.f));
+}
+inline double_cuda scalbn(double_cuda x, int e) { return ldexp(x, e); }
+#define CUDAPORT_TWO_DOUBLES(memory) \
+    inline double_cuda modf(double_cuda x, memory double_cuda* whole) { \
+        const double_cuda t = trunc(x); \
+        *whole = t; \
+        return isinf(x) ? copysign(double_cuda(0), x) : copysign(x - t, x); \
+    } \
+    inline double_cuda frexp(double_cuda x, memory int* e) { \
+        const int power = x == 0 || !isfinite(x) ? 0 : cudaport::take_apart(x.bits & ~cudaport::f64_sign).e - 1022; \
+        *e = power; \
+        return ldexp(x, -power); \
+    }
+CUDAPORT_TWO_DOUBLES(device)
+CUDAPORT_TWO_DOUBLES(thread)
+CUDAPORT_TWO_DOUBLES(threadgroup)
+#undef CUDAPORT_TWO_DOUBLES
+// sin(pi * (x + quarters / 2)): takes away the nearest multiple of 1/2, which is exact.
+CUDAPORT_CALL double_cuda sine_of_pi(double_cuda x, int quarters) {
+    if (!isfinite(x)) return CUDAPORT_F64(cudaport::f64_nan);
+    const double_cuda half_turns = x - 2 * rint(x * 0.5f), nearest = rint(2 * half_turns);
+    const double_cuda angle = (half_turns - nearest * 0.5f) * CUDAPORT_F64(0x400921fb54442d18ul);
+    const int quarter = (int(nearest) + quarters) & 3;
+    const double_cuda result = quarter & 1 ? cos(angle) : sin(angle);
+    return quarter & 2 ? -result : result;
+}
+inline double_cuda sinpi(double_cuda x) { return sine_of_pi(x, 0); }
+inline double_cuda cospi(double_cuda x) { return sine_of_pi(x, 1); }
 CUDAPORT_CALL double_cuda hypot(double_cuda x, double_cuda y) {
     const double_cuda a = fmax(fabs(x), fabs(y)), b = fmin(fabs(x), fabs(y));
     return a == 0 || isinf(a) ? a : a * sqrt(1 + (b / a) * (b / a));
@@ -725,15 +773,14 @@ CUDAPORT_SINCOS(threadgroup)
 // after another, with a single change to the memory: if thousands of threads waited for each other, the GPU would
 // take so long that macOS stops it. Every access is an exchange or the like, because a plain atomic load may
 // see an old copy in the GPU core's cache again and again, and then never notices that it is its turn.
-#define CUDAPORT_LONGEST_WAIT 256u
 inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
     device metal::atomic_uint* const half_of = (device metal::atomic_uint*)p;
     const uint taken = 0x7ff8c0dau;
     double_cuda old = 0;
     bool done = false;
-    uint wait = 8;
+    uint turns = 8;
     while (!metal::simd_all(done)) {
-        if (!done && metal::all(metal::simd_broadcast_first(as_type<cudaport::metal_uint2>(ulong(p))) == as_type<cudaport::metal_uint2>(ulong(p)))) {
+        if (!done && cudaport::with_first(ulong(p))) {
             cudaport::metal_uint2 now = {0, taken};  // Lower and upper half.
             if (metal::simd_is_first()) {
                 now.y = metal::atomic_exchange_explicit(half_of + 1, taken, metal::memory_order_relaxed);
@@ -760,9 +807,8 @@ inline double_cuda atomicAdd(device double_cuda* p, double_cuda value) {
                     __threadfence();
                     metal::atomic_exchange_explicit(half_of + 1, now.y, metal::memory_order_relaxed);
                 }
-            } else {  // Ask less and less often, so that the warp which is adding gets through.
-                for (volatile uint left = wait; left > 0; left = left - 1) {}
-                wait = metal::min(wait * 2, CUDAPORT_LONGEST_WAIT);
+            } else {
+                cudaport::pause(turns);
             }
         }
     }

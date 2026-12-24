@@ -18,11 +18,13 @@
     F(8, sin, sin, -1000, 1000, 4) F(9, cos, cos, -1000, 1000, 4) F(10, tan, tan, -100, 100, 8) F(11, asin, asin, -1, 1, 8) \
     F(12, acos, acos, -1, 0.9, 8) F(13, atan, atan, -100, 100, 8) F(14, sinh, sinh, -700, 700, 8) F(15, cosh, cosh, -700, 700, 8) \
     F(16, tanh, tanh, -20, 20, 8) F(17, cbrt, cbrt, -1e6, 1e6, 8) F(18, erf, erf, -5, 5, 16) F(19, erfc, erfc, -3, 26, 16) \
-    F(20, sqrt, sqrt, 0, 1e9, 0.5)
+    F(20, sqrt, sqrt, 0, 1e9, 0.5) F(21, asinh, asinh, -2e9, 2e9, 8) F(22, acosh, acosh, 1.1, 2e9, 8) \
+    F(23, atanh, atanh, -0.99, 0.99, 8) F(24, sinpi, __sinpi, -100, 100, 8) F(25, cospi, __cospi, -100, 100, 8)
 #define PAIRS(F) \
     F(0, powf, pow, 0, 30, 16) F(1, atan2f, atan2, -100, 100, 8) F(2, hypotf, hypot, -1e6, 1e6, 8) F(3, fmodf, fmod, -1e4, 1e4, 0)
 #define DOUBLE_PAIRS(F) \
-    F(0, pow, pow, 0, 80, 8) F(1, atan2, atan2, -100, 100, 8) F(2, hypot, hypot, -1e6, 1e6, 8) F(3, fmod, fmod, -1e6, 1e6, 0)
+    F(0, pow, pow, 0, 80, 8) F(1, atan2, atan2, -100, 100, 8) F(2, hypot, hypot, -1e6, 1e6, 8) F(3, fmod, fmod, -1e6, 1e6, 0) \
+    F(4, fdim, fdim, 3, 1e6, 0)
 #define ONE(number, gpu, cpu, low, high, allowed) case number: return gpu(x);
 #define TWO(number, gpu, cpu, low, high, allowed) case number: return gpu(x, y);
 

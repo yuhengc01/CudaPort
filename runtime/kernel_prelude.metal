@@ -62,6 +62,8 @@ template <typename A> struct common<A, A> { typedef A type; };
 template <typename A, typename B> struct common_type {
     typedef typename common<typename plain<A>::type, typename plain<B>::type>::type type;
 };
+template <typename T, typename From> inline T forward(const From value) { return value; }  // Metal has no moving.
+template <typename T> inline T move(const T value) { return value; }
 template <typename A, typename B> using common_type_t = typename common_type<A, B>::type;
 
 template <typename To, typename From> inline To copy_bytes(To to, From from, ulong size) {
@@ -271,12 +273,15 @@ inline float fma(float a, float b, float c) { return metal::fma(a, b, c); }
 inline float ldexpf(float x, int e) { return metal::ldexp(x, e); }
 inline float ldexp(float x, int e) { return metal::ldexp(x, e); }
 inline float scalbnf(float x, int e) { return metal::ldexp(x, e); }
+inline float scalbn(float x, int e) { return metal::ldexp(x, e); }
 #define CUDAPORT_TWO_RESULTS(memory) \
     inline void sincosf(float x, memory float* s, memory float* c) { *s = metal::sin(x), *c = metal::cos(x); } \
     inline void sincos(float x, memory float* s, memory float* c) { sincosf(x, s, c); } \
     inline void __sincosf(float x, memory float* s, memory float* c) { sincosf(x, s, c); } \
     inline float modff(float x, memory float* whole) { *whole = metal::trunc(x); return x - *whole; } \
-    inline float frexpf(float x, memory int* e) { int power; const float f = metal::frexp(x, power); *e = power; return f; }
+    inline float modf(float x, memory float* whole) { return modff(x, whole); } \
+    inline float frexpf(float x, memory int* e) { int power; const float f = metal::frexp(x, power); *e = power; return f; } \
+    inline float frexp(float x, memory int* e) { return frexpf(x, e); }
 CUDAPORT_TWO_RESULTS(device)
 CUDAPORT_TWO_RESULTS(thread)
 CUDAPORT_TWO_RESULTS(threadgroup)
@@ -482,13 +487,43 @@ CUDAPORT_ATOMIC(device, float, atomicAdd, atomic_fetch_add_explicit)
 CUDAPORT_ATOMIC(device, float, atomicExch, atomic_exchange_explicit)
 
 // Atomics that Metal does not have, made with the ones above.
+namespace cudaport {
+// Whether a thread has the same address as the first one of its warp that is here.
+inline bool with_first(ulong p) {
+    return metal::all(metal::simd_broadcast_first(as_type<metal_uint2>(p)) == as_type<metal_uint2>(p));
+}
+inline void pause(thread uint& turns) {  // Longer and longer, so that whoever is busy with a number gets through.
+    for (volatile uint left = turns; left > 0; left = left - 1) {}
+    turns = metal::min(turns * 2, 256u);
+}
+}  // namespace cudaport
+// Threads that do not succeed at once work together: those of a warp that change the same number do it one after another,
+// with a single change to the memory. If all of them kept trying, the GPU could freeze.
 #define CUDAPORT_UNTIL_UNCHANGED(memory, type, name, next) \
     inline type name(memory type* p, type value) { \
         type old = *(memory volatile type*)p; \
-        for (type seen;; old = seen) { \
-            seen = as_type<type>(atomicCAS((memory uint*)p, as_type<uint>(old), as_type<uint>(type(next)))); \
-            if (as_type<uint>(seen) == as_type<uint>(old)) return old; \
+        uint seen = atomicCAS((memory uint*)p, as_type<uint>(old), as_type<uint>(type(next))), turns = 8; \
+        bool done = seen == as_type<uint>(old); \
+        while (!metal::simd_all(done)) { \
+            if (!done && cudaport::with_first(ulong(p))) { \
+                const uint start = metal::simd_broadcast_first(seen); \
+                const bool last = metal::simd_prefix_exclusive_sum(1u) + 1 == metal::simd_sum(1u); \
+                uint now = start; \
+                bool ready = false; \
+                while (!metal::simd_all(ready)) { \
+                    if (!ready) { \
+                        old = as_type<type>(now); \
+                        now = metal::simd_broadcast_first(as_type<uint>(type(next))); \
+                        if (metal::simd_is_first()) ready = true; \
+                    } \
+                } \
+                if (last) seen = atomicCAS((memory uint*)p, start, now); \
+                seen = metal::simd_max(last ? seen : 0u); \
+                done = seen == start; \
+                if (!done) cudaport::pause(turns); \
+            } \
         } \
+        return old; \
     }
 #define CUDAPORT_MORE_ATOMICS(memory) \
     CUDAPORT_UNTIL_UNCHANGED(memory, uint, atomicInc, old >= value ? 0 : old + 1) \

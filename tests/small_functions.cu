@@ -7,7 +7,7 @@
 
 struct Larger {
     template <typename T, typename U> __device__ typename std::common_type<T, U>::type operator()(T&& a, U&& b) const {
-        return a > b ? a : b;
+        return std::forward<T>(a) > std::move(b) ? a : b;
     }
 };
 template <typename T> __device__ T next(T x);
@@ -28,7 +28,7 @@ template <typename T> __device__ T sum_of_four(T value) {
     return sum;
 }
 
-struct Results { cuFloatComplex single[3]; cuDoubleComplex precise[3]; float size; double precise_size; long long whole[8]; };
+struct Results { cuFloatComplex single[3]; cuDoubleComplex precise[3]; float size; double precise_size; long long whole[8]; double scaled[4]; };
 
 __global__ void small_functions(const cuFloatComplex* in, Results* out, const float* numbers, const double* precise) {
     const cuFloatComplex a = in[0], b = in[1];
@@ -48,6 +48,10 @@ __global__ void small_functions(const cuFloatComplex* in, Results* out, const fl
     r.whole[5] = __dp4a(0x01ff0203, 0x02030405, 7);
     r.whole[6] = __dp4a(0x01ff0203u, 0x02030405u, 7u);
     r.whole[7] = (long long)nearbyint(least) + __ldcs(numbers + 1) * 2;
+    int exponent;
+    r.scaled[0] = ldexp(precise[0], 3), r.scaled[1] = frexp(-precise[0], &exponent);
+    r.scaled[1] *= exponent;
+    r.scaled[2] = modf(-precise[0], &r.scaled[3]);
     out[0] = r;
     __stcs(&out->size, r.size);
 }
@@ -78,6 +82,9 @@ int main() {
     const long long whole[8] = {2008, 1234567890124, 724, 10081, 0x01027f06, 29, 797, 17};
     for (int i = 0; i < 8; i++)
         if (got.whole[i] != whole[i]) std::printf("FAIL: %d is %lld and not %lld\n", i, got.whole[i], whole[i]), wrong++;
+    const double scaled[4] = {std::ldexp(precise, 3), std::ldexp(-precise, -41) * 41, -0.5, -1234567890123.0};
+    for (int i = 0; i < 4; i++)
+        if (got.scaled[i] != scaled[i]) std::printf("FAIL: scaled %d is %.17g and not %.17g\n", i, got.scaled[i], scaled[i]), wrong++;
     std::printf("small_functions: %d wrong, %s\n", wrong, cudaGetErrorString(cudaGetLastError()));
     return wrong;
 }
