@@ -7,7 +7,7 @@ How much real CUDA code CudaPort handles, measured on GitHub's Macs with
 **Random programs** are generated: each compares thousands of GPU answers with the CPU's, bit by bit.
 
 New work is tried first on the [`test`](https://github.com/yuhengc01/CudaPort/tree/test) branch, where these versions are from.
-[Release 0.3.0](https://github.com/yuhengc01/CudaPort/releases/tag/v0.3.0) has the same code as the last one below.
+The code on the front page is the same as the last one below. It is not in a release yet.
 
 ## Progress
 
@@ -23,7 +23,7 @@ hung the GPU of a Mac also took it away from the ones after them, which are list
 
 `a3c060a` splits launches that take so long that macOS would stop them, lets blocks that run at the same time see each
 other's `volatile` values, and changes how threads add to one double: that froze the GPU in 17 of 800 test runs, and now in
-none of 800. Two runs before it are not in the table: each had a mistake in the new splitting that hung the GPU, so many
+1 of more than 2,200. Two runs before it are not in the table: each had a mistake in the new splitting that hung the GPU, so many
 programs after it could not be tested.
 
 ## What happened to all 578 programs
