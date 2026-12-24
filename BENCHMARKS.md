@@ -1,13 +1,13 @@
 # Benchmark results
 
 How much real CUDA code CudaPort handles, measured on GitHub's Macs with
-[`benchmark/run.py`](https://github.com/yuhengc01/CudaPort/blob/test/benchmark/run.py). Every result is listed, including the bad ones.
+[`benchmark/run.py`](https://github.com/yuhengc01/CudaPort/blob/main/benchmark/run.py). Every result is listed, including the bad ones.
 
 **Real programs** are the 578 CUDA programs of [HeCBench](https://github.com/ORNL/HeCBench), unchanged, at a fixed version.
 **Random programs** are generated: each compares thousands of GPU answers with the CPU's, bit by bit.
 
-The versions below are from the [`test`](https://github.com/yuhengc01/CudaPort/tree/test) branch, where new work is tried first.
-The newest release does not have all of it yet.
+New work is tried first on the [`test`](https://github.com/yuhengc01/CudaPort/tree/test) branch, where these versions are from.
+[Release 0.3.0](https://github.com/yuhengc01/CudaPort/releases/tag/v0.3.0) has the same code as the last one below.
 
 ## Progress
 
@@ -258,8 +258,6 @@ base64e, bitcracker, blas-gemmEx, concurrentKernels, lut-gemm, mallocFree, minim
 </details>
 
 ## Run it yourself
-
-On the `test` branch:
 
 ```bash
 benchmark/run.py random --count 20

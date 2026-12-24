@@ -34,8 +34,8 @@ Time per step for 20,736 particles on an Apple M4, average of the first 40 steps
 
 ## How much works
 
-**[All results](BENCHMARKS.md)**: 578 real CUDA programs that other people wrote, with every failure listed, and
-hundreds of random programs whose answers are compared with the CPU's.
+**[All benchmark results](BENCHMARKS.md)**: 578 real CUDA programs that other people wrote, with every failure
+listed, and 200 random programs whose answers are compared with the CPU's. The page shows how this changes over time.
 
 ## Try it
 
@@ -88,8 +88,12 @@ Two differences that CudaPort cannot report: Apple GPUs ignore a kernel's access
 its memory, where NVIDIA's stop with an error, and math functions given an integer, like
 `sqrt(2)`, work in `float`, where CUDA uses `double`.
 
-It is tested on GitHub's virtual Macs (Apple M1, macOS 15 and 26) after every change, and
-now and then on an Apple M4.
+It is tested on GitHub's virtual Macs (Apple M1, macOS 15 and 26) after every change. Those cannot test memory that the
+CPU and GPU share, which is only tested now and then on an Apple M4.
+
+macOS stops GPU work that takes longer than a few seconds, so CudaPort splits long launches into parts that run one
+after the other. A kernel whose blocks wait for each other can therefore hang when it has more than 8192 threads, unless
+its file uses `volatile` pointers: those launches are never split.
 
 CudaPort should refuse code it cannot translate faithfully instead of guessing.
 If it ever gives a wrong answer silently, that is a bug: please report it.
