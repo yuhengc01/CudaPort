@@ -359,7 +359,6 @@ inline void __threadfence_block() {
 constant int warpSize = 32;
 inline void __syncwarp(uint = ~0u) { metal::simdgroup_barrier(CUDAPORT_ALL_MEMORY); }
 inline uint __activemask() { return uint(metal::simd_vote::vote_t(metal::simd_active_threads_mask())); }
-inline uint __activemask() { return uint(metal::simd_vote::vote_t(metal::simd_active_threads_mask())); }
 inline uint __ballot_sync(uint mask, bool vote) {
     // The compiler moves a ballot(true) out of an if, so ask for the active threads separately.
     return uint(metal::simd_vote::vote_t(metal::simd_ballot(vote))) & __activemask() & mask;

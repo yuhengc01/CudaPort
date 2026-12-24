@@ -32,6 +32,11 @@ Time per step for 20,736 particles on an Apple M4, average of the first 40 steps
 | DFSPH | 9.0 ms | 25 ms | 130 ms |
 | Position based | 25 ms | 102 ms | 544 ms |
 
+## How much works
+
+**[All results](BENCHMARKS.md)**: 578 real CUDA programs that other people wrote, with every failure listed, and
+hundreds of random programs whose answers are compared with the CPU's.
+
 ## Try it
 
 You need an Apple Silicon Mac with macOS 15 or newer and Apple's Command Line
@@ -55,30 +60,33 @@ Add `CUDAPORT_TRACE=1` before a program to see each kernel run on the GPU.
 - Kernels launched with `kernel<<<grid, block>>>(...)`, in one or several `.cu` files, also
   template kernels and kernels in namespaces
 - `blockIdx`, `threadIdx`, `blockDim`, `gridDim`, `__syncthreads()`, also in `__device__` functions
-- `__shared__` arrays of fixed and dynamic size, `__device__` and `__constant__` variables
+- `__shared__` arrays of fixed and dynamic size, also in `__device__` functions, `__device__` and `__constant__` variables
 - `double`, calculated with whole numbers because Apple GPUs do not have it. `+ - * /`,
   `sqrt`, `fma` and conversions give the same bits as real hardware; functions such as `exp`
   are very close. It is much slower than `float`.
-- Warp functions such as `__shfl_sync` and `__ballot_sync`, with warps of 32 threads as on NVIDIA
+- 16-bit numbers: `half`, `bfloat16` and their pairs
+- Warp functions such as `__shfl_sync` and `__ballot_sync`, with warps of 32 threads as on NVIDIA,
+  and cooperative groups: blocks, tiles and `coalesced_threads`
 - `atomicAdd`, `atomicMin`, `atomicCAS` and the other basic atomics on 32-bit numbers, and
   `atomicAdd` on 64-bit ones
 - Vectors such as `float3`, `int3` and `uchar4`, with CUDA's sizes and `helper_math.h`
-- Thrust's `fill`, `transform`, `reduce`, `exclusive_scan`, `sort` and `sort_by_key` on
-  plain pointers with `thrust::device`, including `__device__` lambdas such as `[dt]`
+- Thrust's `device_vector` and `host_vector`, and algorithms such as `transform`, `reduce`, `sort`,
+  `copy_if` and both scans, with functions, functors and `__device__` lambdas such as `[=]`
 - Memory that the CPU and GPU share (`cudaMallocManaged`, `cudaMallocHost`), linked lists included
 - Streams, events for timing, and CUDA's error reporting. Streams run in the order of the
   calls, not at the same time.
 
 ## What does not work yet
 
-- Textures, half precision (`cuda_fp16.h`), kernels inside a class
-- `thrust::device_vector`, the rest of Thrust, CUB, cuBLAS, cuFFT and OpenGL sharing
+- Textures, kernels inside a class, `blockIdx` and `threadIdx` in methods of structs
+- Thrust's special iterators, CUB, cuBLAS, cuFFT and OpenGL sharing
 
 Two differences that CudaPort cannot report: Apple GPUs ignore a kernel's access outside
 its memory, where NVIDIA's stop with an error, and math functions given an integer, like
 `sqrt(2)`, work in `float`, where CUDA uses `double`.
 
-It has only been tested on an Apple M4.
+It is tested on GitHub's virtual Macs (Apple M1, macOS 15 and 26) after every change, and
+now and then on an Apple M4.
 
 CudaPort should refuse code it cannot translate faithfully instead of guessing.
 If it ever gives a wrong answer silently, that is a bug: please report it.
