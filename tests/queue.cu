@@ -24,6 +24,17 @@ __global__ void long_one(unsigned int* where, int turns) {
     if (threadIdx.x == 255) where[blockIdx.y * gridDim.x + blockIdx.x] += value ^ (blockIdx.x * 1000 + blockIdx.y * 10 + gridDim.y);
 }
 
+// Blocks that run at the same time and take turns, so this small launch must stay whole.
+__global__ void in_turn(int* turn, int* late) {
+    if (threadIdx.x) return;
+    for (int round = 0; round < 10; round++) {
+        int waited = 0;
+        while (atomicAdd(turn, 0) != round * int(gridDim.x) + int(blockIdx.x) && ++waited < 1000000) {}
+        if (waited == 1000000) atomicAdd(late, 1);
+        atomicAdd(turn, 1);
+    }
+}
+
 int main() {
     const int count = 100000, steps = 300, blocks = (count + 255) / 256;
     static int cpu[2][count], result[count];
@@ -79,6 +90,12 @@ int main() {
     cudaMemcpy(places, where, sizeof places, cudaMemcpyDeviceToHost);
     for (int i = 0; i < long_turns; i++) last = last * 1664525 + 1013904223;
     for (unsigned int i = 0; i < 700 * 9; i++) wrong += places[i] != (last ^ (i % 700 * 1000 + i / 700 * 10 + 9));
+    int *turn, turns_and_late[2] = {0, 0};
+    cudaMalloc(&turn, sizeof turns_and_late);
+    cudaMemcpy(turn, turns_and_late, sizeof turns_and_late, cudaMemcpyHostToDevice);
+    in_turn<<<8, 256>>>(turn, turn + 1);
+    cudaMemcpy(turns_and_late, turn, sizeof turns_and_late, cudaMemcpyDeviceToHost);
+    wrong += turns_and_late[0] != 80 || turns_and_late[1] != 0;
     const cudaError_t error = waited ? waited : cudaGetLastError();
     std::printf("queue: %d dependent steps, %d wrong, %s\n", steps, wrong, cudaGetErrorString(error));
     return wrong || error;

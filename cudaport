@@ -1625,7 +1625,7 @@ def translate(path, folders, defines):
             host.append(code)
             position = (item.file, item.line + code.count("\n"))
     # Threads can only wait for another block with volatile (or atomics), and then all blocks must run at the same time.
-    # shortcut: this is for all kernels of a file, and waiting with atomics alone is not noticed; per kernel if that matters.
+    # shortcut: this is for all kernels of a file, and waiting with atomics alone is only noticed in small launches.
     device_code = [tokens_in(items[i]) for i in needed | set(kernels)] + [found.params + found.body for found in lambdas.values()]
     whole = "true" if any(star for tokens in device_code for star in volatile_pointers(tokens)) else "false"
     module = f'static ::cudaport::Module cudaport_module(R"cudaport_msl({"".join(metal)})cudaport_msl", {whole});\n'

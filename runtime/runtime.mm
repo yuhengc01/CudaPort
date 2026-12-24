@@ -282,11 +282,13 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
             const bool quick = known != s.quick.end() && slice * (length - done) <= known->second * 2;
             if (!quick) submit();
             // CUDA may run blocks in any order, so a launch that takes long is split before macOS stops it. The first
-            // part of a new kernel only shows how long it takes.
+            // part of a new kernel only shows how long it takes. This many threads fit on every Apple GPU at the same
+            // time, and the blocks of such a launch may wait for each other, so it stays whole.
+            constexpr uint64_t together = 8192;
             size[side] = length - done;
-            if (!quick && !module.whole) {
+            if (!quick && !module.whole && slice * length > together) {
                 const auto part = s.part.find(kernel);
-                size[side] = std::clamp<uint64_t>((part != s.part.end() ? part->second : slice * length / 64) / slice, 1, size[side]);
+                size[side] = std::clamp<uint64_t>((part != s.part.end() ? part->second : together) / slice, 1, size[side]);
             }
             const uint64_t threads = slice * size[side];
             unsigned int position[8] = {0, 0, 0, 0, g.x, g.y, g.z, 0};  // Two uint3 in Metal.

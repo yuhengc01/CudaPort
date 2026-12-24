@@ -142,7 +142,7 @@ def judge(code, log):
         return code
     if re.search(r"^\W*pass(ed)?\W*$", log, re.I | re.M) and code == 0:
         return "right"
-    if re.search(r"(cannot|can't|could ?n[o']t|fail(ed)? to|not able to|unable to|error).{0,25}(open|load|read|stat|find)|(not|n't) (be |been )?(opened|found|exist)|no such file|file error|filesystem::exists|Assertion failed: \((file|f != NULL)\)|bad file|invalid infile|file open fails|the \w+ input file|<input_file_name>|^usage: .*(-grid|infile)", log, re.I | re.M):
+    if re.search(r"(cannot|can't|could ?n[o']t|fail(ed)? to|not able to|unable to|error).{0,25}(open|load|read|stat|find|import)|(not|n't) (be |been )?(opened|found|exist)|no such file|file error|filesystem::exists|Assertion failed: \((file|f != NULL)\)|bad file|invalid infile|file open fails|the \w+ input file|<input_file_name>|^usage: .*(-grid|infile)", log, re.I | re.M):
         return "needs a file"
     if re.search(r"\bfail(ed|ure)?\b|\bmismatch|\bincorrect\b|\bwrong\b|\bERROR:(?! *[-.\d])|\bnan\b", log, re.I):
         return "WRONG"
