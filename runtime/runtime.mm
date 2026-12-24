@@ -415,7 +415,7 @@ cudaError_t cudaStreamQuery(cudaStream_t) { return cudaDeviceSynchronize(); }
 
 cudaError_t cudaGetDeviceCount(int* count) {
     if (!count) return report(cudaErrorInvalidValue);
-    *count = state().resident ? 1 : 0;
+    *count = state().device ? 1 : 0;
     return *count ? cudaSuccess : report(cudaErrorNoDevice);
 }
 cudaError_t cudaGetDevice(int* device) {
