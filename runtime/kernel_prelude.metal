@@ -8,15 +8,16 @@
 // Where a thread is, as CUDA's uint3 variables.
 #define CUDAPORT_POSITION \
     cudaport::metal_uint3 cudaport_block [[threadgroup_position_in_grid]], \
-    cudaport::metal_uint3 cudaport_grid [[threadgroups_per_grid]], \
     cudaport::metal_uint3 cudaport_thread [[thread_position_in_threadgroup]], \
     cudaport::metal_uint3 cudaport_threads [[threads_per_threadgroup]], \
     uint cudaport_lane [[thread_index_in_simdgroup]], \
     constant ulong* cudaport_variables [[buffer(1)]], \
+    constant cudaport::metal_uint3* cudaport_part [[buffer(2)]], /* The first block of this part, and the whole grid. */ \
     threadgroup char* cudaport_shared [[threadgroup(0)]]
 #define CUDAPORT_HERE \
     cudaport_context cudaport_here = { \
-        {cudaport_block.x, cudaport_block.y, cudaport_block.z}, {cudaport_grid.x, cudaport_grid.y, cudaport_grid.z}, \
+        {cudaport_part[0].x + cudaport_block.x, cudaport_part[0].y + cudaport_block.y, cudaport_part[0].z + cudaport_block.z}, \
+        {cudaport_part[1].x, cudaport_part[1].y, cudaport_part[1].z}, \
         {cudaport_thread.x, cudaport_thread.y, cudaport_thread.z}, \
         {cudaport_threads.x, cudaport_threads.y, cudaport_threads.z}, cudaport_lane, cudaport_variables, cudaport_shared};
 #define CUDAPORT_THREAD_WORDS \

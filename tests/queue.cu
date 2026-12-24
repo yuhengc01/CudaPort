@@ -17,6 +17,13 @@ __global__ void heavy(unsigned int* sums, int turns) {
     atomicAdd(&sums[threadIdx.x], value);
 }
 
+// Many seconds in all, which only works in parts. Every block writes down where it is.
+__global__ void long_one(unsigned int* where, int turns) {
+    unsigned int value = threadIdx.x;
+    for (int i = 0; i < turns; i++) value = value * 1664525 + 1013904223;
+    if (threadIdx.x == 255) where[blockIdx.y * gridDim.x + blockIdx.x] += value ^ (blockIdx.x * 1000 + blockIdx.y * 10 + gridDim.y);
+}
+
 int main() {
     const int count = 100000, steps = 300, blocks = (count + 255) / 256;
     static int cpu[2][count], result[count];
@@ -62,6 +69,16 @@ int main() {
         for (int j = 0; j < turns; j++) value = value * 1664525 + 1013904223;
         wrong += found[i] != value * launches * many;
     }
+    const dim3 grid(700, 9);
+    const int long_turns = 1000000;
+    unsigned int *where, last = 255;
+    static unsigned int places[700 * 9];
+    cudaMalloc(&where, sizeof places);
+    cudaMemset(where, 0, sizeof places);
+    long_one<<<grid, 256>>>(where, long_turns);
+    cudaMemcpy(places, where, sizeof places, cudaMemcpyDeviceToHost);
+    for (int i = 0; i < long_turns; i++) last = last * 1664525 + 1013904223;
+    for (unsigned int i = 0; i < 700 * 9; i++) wrong += places[i] != (last ^ (i % 700 * 1000 + i / 700 * 10 + 9));
     const cudaError_t error = waited ? waited : cudaGetLastError();
     std::printf("queue: %d dependent steps, %d wrong, %s\n", steps, wrong, cudaGetErrorString(error));
     return wrong || error;

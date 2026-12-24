@@ -146,7 +146,8 @@ struct Generated {
         (argument<Arguments>(Body::arguments[i++], declarations, fields, locals), ...);
         return declarations + "struct CUDAPORT_ARGUMENTS { " + fields + "};\n" +
                "kernel void CUDAPORT_KERNEL(constant CUDAPORT_ARGUMENTS& args [[buffer(0)]], "
-               "uint i [[thread_position_in_grid]]) {\n" + locals + Body::code + "}\n";
+               "uint cudaport_i [[thread_position_in_grid]], constant uint* cudaport_part [[buffer(2)]]) {\n"
+               "uint i = cudaport_part[0] + cudaport_i;\n" + locals + Body::code + "}\n";
     }
     template <typename T>
     static void argument(const std::string& name, std::string& declarations, std::string& fields, std::string& locals) {

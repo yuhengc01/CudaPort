@@ -52,3 +52,29 @@ jobs:
         with:
           name: random
           path: benchmark/results/random*
+  freeze:  # Temporary: how often do many threads that add to one double freeze the GPU, alone and next to other work?
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Count
+        run: |
+          ./cudaport tests/queue.cu -o queue
+          for wait in 256 4096; do
+            sed -i '' "s/^#define CUDAPORT_LONGEST_WAIT .*/#define CUDAPORT_LONGEST_WAIT ${wait}u/" runtime/double.metal
+            ./cudaport tests/warps.cu -o warps_$wait
+          done
+          for load in no yes; do
+            if [ $load = yes ]; then (while [ ! -e stop ]; do ./queue > /dev/null 2>&1; done) & fi
+            for wait in 256 4096; do
+              frozen=0; start=$(date +%s)
+              for i in $(seq 1 80); do
+                CUDAPORT_TRACE=1 perl -e 'alarm 60; exec @ARGV' ./warps_$wait > out.txt 2> trace.txt || { frozen=$((frozen + 1)); cat out.txt; grep -v exchange trace.txt; }
+                grep -o 'together ran.*' trace.txt | grep -o '[0-9.]* us' >> times_${load}_$wait.txt || true
+              done
+              echo "RESULT load=$load wait=$wait: $frozen of 80 failed in $(($(date +%s) - start)) s; middle time $(sort -n times_${load}_$wait.txt | sed -n 40p), longest $(sort -n times_${load}_$wait.txt | tail -1)"
+            done
+          done
+          touch stop

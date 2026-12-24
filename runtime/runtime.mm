@@ -52,6 +52,8 @@ struct State {
     // other launches get their own.
     // shortcut: ignores that arguments can make a kernel slower; split bundles by time when somebody runs into it.
     std::map<const void*, uint64_t> quick;
+    std::map<const void*, uint64_t> part;  // How many threads of a kernel can run in about a quarter of a second.
+    double seconds = 0;  // That the GPU has worked.
     id<MTLSharedEvent> order = [device newSharedEvent];
     uint64_t submissions = 0;
 
@@ -82,7 +84,11 @@ cudaError_t report(cudaError_t error) {
 
 bool completed(const State::Submitted& work) {
     if (work.commands.status != MTLCommandBufferStatusCompleted) return false;
-    const bool quick = work.commands.GPUEndTime - work.commands.GPUStartTime < 0.05;
+    const double seconds = work.commands.GPUEndTime - work.commands.GPUStartTime;
+    const bool quick = seconds < 0.05;
+    state().seconds += seconds;
+    if (work.kernels.size() == 1)  // Other parts may have more to do, so go up in steps.
+        state().part[work.kernels[0].first] = work.kernels[0].second * std::clamp(0.25 / std::max(seconds, 1e-9), 1e-9, 8.0);
     for (const auto& [kernel, threads] : work.kernels) {
         uint64_t& most = state().quick[kernel];
         most = quick ? std::max(most, threads) : std::min(most, (threads - 1) / 2);  // Twice as many also count as quick.
@@ -262,13 +268,29 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
         }
 
         while (!s.submitted.empty() && completed(s.submitted.front())) s.submitted.erase(s.submitted.begin());
-        for (size_t i = 0; i < count; ++i) {
+        const double seconds_before = s.seconds;
+        size_t i = 0;
+        unsigned int done = 0;  // Of the longest side of the step's grid.
+        while (i < count) {
             const dim3 g = steps[i].grid, b = steps[i].block;
             const void* const kernel = (__bridge const void*)pipelines[i];
-            const uint64_t threads = uint64_t(g.x) * g.y * g.z * (b.x ? uint64_t(b.x) * b.y * b.z : 1);
+            const int side = g.x >= g.y && g.x >= g.z ? 0 : g.y >= g.z ? 1 : 2;
+            unsigned int size[3] = {g.x, g.y, g.z};
+            const unsigned int length = size[side];
+            const uint64_t slice = uint64_t(g.x) * g.y * g.z / length * (b.x ? uint64_t(b.x) * b.y * b.z : 1);
             const auto known = s.quick.find(kernel);
-            const bool quick = known != s.quick.end() && threads <= known->second * 2;
+            const bool quick = known != s.quick.end() && slice * (length - done) <= known->second * 2;
             if (!quick) submit();
+            // CUDA may run blocks in any order, so a launch that takes long is split before macOS stops it. The first
+            // part of a new kernel only shows how long it takes.
+            size[side] = length - done;
+            if (!quick) {
+                const auto part = s.part.find(kernel);
+                size[side] = std::clamp<uint64_t>((part != s.part.end() ? part->second : slice * length / 64) / slice, 1, size[side]);
+            }
+            const uint64_t threads = slice * size[side];
+            unsigned int position[8] = {0, 0, 0, 0, g.x, g.y, g.z, 0};  // Two uint3 in Metal.
+            position[side] = done;
             if (!s.open) {
                 s.open = [s.queue commandBuffer];
                 if (s.submissions) [s.open encodeWaitForEvent:s.order value:s.submissions];
@@ -280,30 +302,34 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
             [s.encoder setComputePipelineState:pipelines[i]];
             [s.encoder setBytes:steps[i].arguments length:steps[i].size atIndex:0];
             if (!variables.empty()) [s.encoder setBytes:variables.data() length:variables.size() * 8 atIndex:1];
+            [s.encoder setBytes:position length:sizeof position atIndex:2];
             if (steps[i].shared) [s.encoder setThreadgroupMemoryLength:(steps[i].shared + 15) / 16 * 16 atIndex:0];
             if (b.x) {
-                [s.encoder dispatchThreadgroups:MTLSizeMake(g.x, g.y, g.z)
+                [s.encoder dispatchThreadgroups:MTLSizeMake(size[0], size[1], size[2])
                           threadsPerThreadgroup:MTLSizeMake(b.x, b.y, b.z)];
             } else {
-                const NSUInteger group = std::min<NSUInteger>(g.x, pipelines[i].maxTotalThreadsPerThreadgroup);
-                [s.encoder dispatchThreads:MTLSizeMake(g.x, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+                const NSUInteger group = std::min<NSUInteger>(size[0], pipelines[i].maxTotalThreadsPerThreadgroup);
+                [s.encoder dispatchThreads:MTLSizeMake(size[0], 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
             }
             [s.encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];  // The next step sees what this one wrote.
             s.open_kernels.push_back({kernel, threads});
             if (!quick || s.open_kernels.size() >= 16) submit();
+            done += size[side];
+            if (done == length) {
+                done = 0;
+                ++i;
+            } else if (const cudaError_t error = finish()) {
+                return error;
+            }
         }
         if (s.submitted.empty()) submit();  // The GPU has nothing to do, so start now; otherwise collect more, which is faster.
         if (!s.trace) return cudaSuccess;
 
-        submit();
-        const std::vector<State::Submitted> traced = s.submitted;
         if (const cudaError_t error = finish()) return error;
-        double seconds = 0;
-        for (const State::Submitted& work : traced) seconds += work.commands.GPUEndTime - work.commands.GPUStartTime;
         std::string names;
-        for (size_t i = 0; i < count; ++i) names += (i ? ", " : "") + std::string(steps[i].kernel);
+        for (size_t n = 0; n < count; ++n) names += (n ? ", " : "") + std::string(steps[n].kernel);
         std::fprintf(stderr, "cudaport: %s ran on %s in %.1f us\n", names.c_str(), s.device.name.UTF8String,
-                     seconds * 1e6);
+                     (s.seconds - seconds_before) * 1e6);
         return cudaSuccess;
     }
 }
@@ -311,9 +337,13 @@ cudaError_t add(const cudaport::Module& module, const cudaport::Step* steps, siz
 // Copying and filling memory in between launches, without waiting for them.
 constexpr cudaport::Module memory_kernels(R"(
     struct Copy { device uint* to; device const uint* from; };
-    kernel void copy(constant Copy& c [[buffer(0)]], uint i [[thread_position_in_grid]]) { c.to[i] = c.from[i]; }
+    kernel void copy(constant Copy& c [[buffer(0)]], uint i [[thread_position_in_grid]], constant uint* part [[buffer(2)]]) {
+        c.to[part[0] + i] = c.from[part[0] + i];
+    }
     struct Fill { device uint* to; uint value; };
-    kernel void fill(constant Fill& f [[buffer(0)]], uint i [[thread_position_in_grid]]) { f.to[i] = f.value; }
+    kernel void fill(constant Fill& f [[buffer(0)]], uint i [[thread_position_in_grid]], constant uint* part [[buffer(2)]]) {
+        f.to[part[0] + i] = f.value;
+    }
 )");
 
 bool whole_words(uint64_t addresses, size_t size) { return (addresses | size) % 4 == 0 && size / 4 <= UINT32_MAX; }

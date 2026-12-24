@@ -235,6 +235,9 @@ class Item:
             self.kind, self.name = self.classify()
         self.names = self.names or ([self.name] if self.name else [])
         template = solid(self.about.template)
+        for i, t in enumerate(self.solid[:-1] if self.kind == "type" else []):  # Its methods can have some, too.
+            if t.text == "template" and self.solid[i + 1].text == "<":
+                template += self.solid[i + 1:closing(self.solid, i + 1, ("<", ">"))]
         self.types = {metal_name(t.text) for last, t in zip(template, template[1:])
                       if last.text in ("typename", "class", ".") and t.kind == "word"} - {"std"}
         if self.kind in ("function", "kernel"):  # And the types that it defines for itself.
@@ -549,11 +552,6 @@ def to_metal(tokens, types, in_function=False):
                 out.append(f"thread {run}")  # What a method returns.
                 i = end
                 continue
-            if not in_function and after and text(solid(tokens[end:equals])) == "&&" and tokens[equals].kind == "word" \
-                    and tokens[next_solid(tokens, equals + 1)].text in (",", ")"):
-                out.append(f"const {run} ")  # A method's T&& can be in any memory, so it gets a copy, which it cannot change.
-                i = equals
-                continue
             if after == "=" and tokens[name].kind == "word" and (in_function or stop is not None):
                 if stop is None or tokens[stop].text != ";":
                     raise Refused(t, "declare one reference variable at a time in device code")
@@ -752,8 +750,8 @@ def separate_declarations(tokens, types):
     return out
 
 
-def parse_param(tokens, types):
-    """Classify one function parameter as a value, pointer, const reference or reference."""
+def parse_param(tokens, types, own=()):
+    """Classify one function parameter as a value, pointer, const reference or reference. The function's template has the types `own`."""
     words = [t for t in solid(tokens) if t.text not in ("__restrict__", "__restrict")]
     equals = next((i for i, t in enumerate(words) if t.text == "="), len(words))
     default, words = words[equals:], words[:equals]
@@ -765,6 +763,8 @@ def parse_param(tokens, types):
             kind = {"*": "pointer", "&": "reference"}[words[marks[-1]].text]
             base, name = words[:marks[-1]], [t for t in words[marks[-1] + 1:] if t.text != "const"]
             if [words[i].text for i in marks[-2:]] == ["&", "&"]:
+                if marks[-2] == 1 and metal_name(words[0].text) in own:  # A T&& takes anything, so it is like a const T&.
+                    return Param(tokens, "const reference", [words[0]._replace(text="const"), words[0]], metal_name(text(name)), default)
                 return Param(tokens, "moved reference", words[:marks[-2]], metal_name(text(name)) if name else "", default)
         elif array is not None:
             kind, base, name = "pointer", words[:array - 1], [words[array - 1]]
@@ -812,7 +812,7 @@ def looks_like_param(tokens, types):
             and before[-1].kind in ("word", "punct") and not any(t.kind == "number" or t.text in "()." for t in before))
 
 
-def settle_references(tokens, types):
+def settle_references(tokens, types, own=()):
     """Give the reference parameters of methods and lambdas a memory: the thread's own."""
     out, i = [], 0
     while i < len(tokens):
@@ -820,7 +820,7 @@ def settle_references(tokens, types):
             end = closing(tokens, i)
             groups = split_commas(tokens[i + 1:end])
             if groups and all(looks_like_param(g, types) for g in groups):
-                params = [parse_param(g, types) for g in groups]
+                params = [parse_param(g, types, own) for g in groups]
                 if any("reference" in p.kind for p in params):
                     before = next((t.text for t in reversed(out) if t.kind != "space"), "")
                     copies = len(params) == 1 and before in [t.text for t in params[0].base]  # A copy constructor.
@@ -840,7 +840,7 @@ def metal_function(item, types, context):
     needs_context = item.name in context.functions
     end = closing(tokens, about.at)
     params = [] if text(tokens[about.at + 1:end]).strip() == "void" else [
-        parse_param(g, types) for g in split_commas(tokens[about.at + 1:end])]
+        parse_param(g, types, item.types) for g in split_commas(tokens[about.at + 1:end])]
     doubles = any(is_double(t) or t.text in DOUBLE_NAMES or t.text == "double" for t in tokens)
     head = to_metal(spaced([t for t in about.front if not (doubles and t.text == "constexpr")]), types)
     body = next((i for i in range(end, len(tokens)) if tokens[i].text == "{"), None)
@@ -1116,7 +1116,7 @@ def metal_item(item, types, context):
         if plain and len(plain) < len(groups):
             pointers = "".join(f" typedef device {text(solid(plain[0]))} {text(solid(g))};" for g in groups if g not in plain)
             tokens = tokens[:start] + [t for i, g in enumerate(plain) for t in ([tokens[-1]._replace(text=",")] if i else []) + g] + tokens[-1:]
-    return to_metal(context.in_methods(settle_references(tokens, types), item.type_names), types) + pointers
+    return to_metal(context.in_methods(settle_references(tokens, types, item.types), item.type_names), types) + pointers
 
 
 def metal_kernel(kernel, unique, types, context):
