@@ -19,7 +19,7 @@ import tempfile
 from collections import namedtuple
 
 RUNTIME = pathlib.Path(__file__).resolve().parent / "runtime"
-DEVICE_HEADERS = {"helper_math.h"}  # Headers in RUNTIME with functions that kernels can call.
+DEVICE_HEADERS = {"helper_math.h", "cuComplex.h"}  # Headers in RUNTIME with functions that kernels can call.
 
 Token = namedtuple("Token", "kind text line file")
 Signature = namedtuple("Signature", "template front opener at")
@@ -65,6 +65,7 @@ STD_NAMES = {"size_t", "ptrdiff_t", "min", "max", "abs", "isnan", "isinf", "isfi
         "acos acosh asin asinh atan atan2 atanh cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax "
         "fmin fmod frexp hypot ldexp log log10 log1p log2 lrint lround modf nearbyint pow rint round sin sinh sqrt tan tanh "
         "trunc").split()}
+NOT_IN_METAL = {"swap", "common_type", "common_type_t"}  # But in kernel_prelude.metal.
 THREAD_WORDS = {"blockIdx", "blockDim", "threadIdx", "gridDim"}
 WARP_FUNCTIONS = {f"__shfl_{how}" for how in ("sync", "xor_sync", "up_sync", "down_sync", "xor", "up", "down")} | {
     "__shfl", "this_thread_block", "coalesced_threads"}
@@ -164,6 +165,16 @@ def signature(item):
     return Signature(template, front, "", len(item))
 
 
+def name_at_end(front):
+    """f for 'float f', and also for 'float f<3>', which is f for one template argument."""
+    depth = 0
+    for i in range(len(front) - 1, -1, -1):
+        depth += front[i].count(">") - front[i].count("<")
+        if depth <= 0:
+            return front[i - 1 if 0 < i < len(front) - 1 else i]
+    return front[-1]
+
+
 def opens_namespace(item):
     words = [t.text for t in solid(item)]
     return words[0] == "namespace" or words[:2] == ["inline", "namespace"] or words == ["extern", '"C"', "{"]
@@ -244,11 +255,11 @@ class Item:
         variable = front[front.index("[") - 1] if "[" in front else front[-1]
         if "__device__" in front or "__constant__" in front:
             if self.about.opener == "(" and "__constant__" not in front:
-                return "function", "operator" if "operator" in front else front[-1]
+                return "function", "operator" if "operator" in front else name_at_end(front)
             return "device variable", variable
         if "constexpr" in front and self.about.opener == "(":  # Kernels can call these, too.
             if self.solid[-1].text == "}":
-                return "function", "operator" if "operator" in front else front[-1]
+                return "function", "operator" if "operator" in front else name_at_end(front)
             first = self.solid[next(i for i, t in enumerate(self.solid) if t.text == "(") + 1].text
             return ("host", None) if first in BUILTIN_TYPES | QUALIFIERS | {")"} else ("constant", variable)
         if "__shared__" in front:
@@ -516,7 +527,7 @@ def to_metal(tokens, types, in_function=False):
             i += 1
             continue
         if t.text == "std" and next_solid(tokens, i + 1) == i + 1 and text(tokens[i + 1:i + 3]) == "::":
-            out.append("" if tokens[i + 3].text in STD_NAMES else "cudaport::" if tokens[i + 3].text == "swap" else "metal::")
+            out.append("" if tokens[i + 3].text in STD_NAMES else "cudaport::" if tokens[i + 3].text in NOT_IN_METAL else "metal::")
             i += 3
             continue
         if t.kind != "word" or t.text not in type_words:
@@ -917,6 +928,7 @@ class Context:
 
     def size_for_any_type(self, item, base, name, sizes):
         """How much memory a function's variable needs at most, because the kernel cannot know a template's types."""
+        sizes = with_constants(item, name, sizes)
         if self.cub and base[-1].text == "TempStorage":
             return f"sizeof(char{to_metal(spaced(sizes), self.types)})"
         numbers = {metal_name(t.text) for t in item.about.template if t.kind == "word"} - item.types - BUILTIN_TYPES
@@ -1019,6 +1031,21 @@ class Context:
                 else:
                     out.append("threadgroup " + to_metal(item.tokens[start + 1:], self.types))
         return " ".join(out)
+
+
+def with_constants(item, name, tokens):
+    """The tokens, with the values of constants that the function defines before `name`: a kernel does not know them."""
+    words, values = item.solid, {}
+    for i, t in enumerate(words[:-1]):
+        if (t.text, t.line) == (name.text, name.line):
+            break
+        if t.kind == "word" and words[i + 1].text == "=":
+            start = max((j for j in range(i) if words[j].text in ("{", "}", ";")), default=0)
+            end = value_end(words, i + 2)
+            if end and {"const", "constexpr"} & {x.text for x in words[start:i]}:
+                value = [x for v in words[i + 2:end] for x in values.get(v.text, [v])]
+                values[t.text] = [t._replace(kind="punct", text="("), *value, t._replace(kind="punct", text=")")]
+    return [x for t in tokens for x in values.get(t.text, [t])]
 
 
 def shared_variables(tokens, at):

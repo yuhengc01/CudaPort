@@ -32,6 +32,7 @@ template <typename T, int Threads = 32> struct WarpReduce {
     static_assert(Threads <= 32 && (Threads & (Threads - 1)) == 0, "a warp has 1, 2, 4, 8, 16 or 32 threads");
     struct TempStorage { char unused; };
     WarpReduce(threadgroup TempStorage&) {}
+    WarpReduce(cudaport_context, threadgroup TempStorage&) {}  // For a program with a function of this name.
     WarpReduce() {}
     template <typename F> T Reduce(cudaport_context here, T value, F f, int valid = Threads) const {
         const int lane = here.lane % Threads;
@@ -48,6 +49,7 @@ template <typename T, int X, BlockReduceAlgorithm = BLOCK_REDUCE_RAKING, int Y =
     static_assert(sizeof(T) <= 16, "CudaPort's BlockReduce takes values of up to 16 bytes");
     struct TempStorage { char unused; };
     BlockReduce(threadgroup TempStorage&) {}
+    BlockReduce(cudaport_context, threadgroup TempStorage&) {}  // For a program with a function of this name.
     BlockReduce() {}
     template <typename F> T Reduce(cudaport_context here, T value, F f, int valid = X * Y * Z) const {
         threadgroup T* const totals = (threadgroup T*)here.pools[0];
@@ -71,6 +73,7 @@ template <typename T, int X, BlockScanAlgorithm = BLOCK_SCAN_RAKING, int Y = 1, 
     static_assert(sizeof(T) <= 16, "CudaPort's BlockScan takes values of up to 16 bytes");
     struct TempStorage { char unused; };
     BlockScan(threadgroup TempStorage&) {}
+    BlockScan(cudaport_context, threadgroup TempStorage&) {}  // For a program with a function of this name.
     BlockScan() {}
     // Returns the total of all threads before this one, which means nothing for the first thread.
     template <typename F> T before(cudaport_context here, T value, thread T& including, thread T& total, F f) const {

@@ -1,5 +1,5 @@
 #pragma once
-// The basic functions of cuBLAS on the GPU, for float, double and half. Matrices are stored column by column.
+// The basic functions of cuBLAS on the GPU, for float, double and half, and gemm and dot for types that are named by a number. Matrices are stored column by column.
 #ifndef __CUDACC__
 #error "CudaPort's cuBLAS can only be used in .cu files"
 #endif
@@ -20,6 +20,26 @@ enum cublasStatus_t {
 };
 enum cublasOperation_t { CUBLAS_OP_N = 0, CUBLAS_OP_T = 1, CUBLAS_OP_C = 2 };
 enum cublasPointerMode_t { CUBLAS_POINTER_MODE_HOST = 0, CUBLAS_POINTER_MODE_DEVICE = 1 };
+enum cublasComputeType_t {
+    CUBLAS_COMPUTE_16F = 173,
+    CUBLAS_COMPUTE_32F = 174,
+    CUBLAS_COMPUTE_64F = 175,
+    CUBLAS_COMPUTE_32I = 176,
+    CUBLAS_COMPUTE_32F_FAST_16F = 177,  // CUDA may calculate these three with fewer digits. Here they are like 32F.
+    CUBLAS_COMPUTE_32F_FAST_16BF = 178,
+    CUBLAS_COMPUTE_32F_FAST_TF32 = 179,
+};
+enum cublasGemmAlgo_t { CUBLAS_GEMM_DEFAULT = -1, CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99 };
+enum cudaDataType_t {
+    CUDA_R_32F = 0,
+    CUDA_R_64F = 1,
+    CUDA_R_16F = 2,
+    CUDA_R_8I = 3,
+    CUDA_R_8U = 8,
+    CUDA_R_32I = 10,
+    CUDA_R_16BF = 14,
+};
+typedef cudaDataType_t cudaDataType;
 struct cublasContext {
     cublasPointerMode_t mode = CUBLAS_POINTER_MODE_HOST;
     cudaStream_t stream = nullptr;  // All streams share one queue.
@@ -203,8 +223,8 @@ template <typename T> void give(cublasHandle_t handle, T* to, T value) {
 }
 constexpr unsigned int divide_up(unsigned int a) { return a / tile + (a % tile != 0); }
 
-template <typename T>
-cublasStatus_t sum(cublasHandle_t handle, int n, const T* x, int incx, const T* y, int incy, T* result, bool absolute, bool root) {
+template <typename T, typename In>  // Adds with T, which can have more digits than the numbers.
+cublasStatus_t sum(cublasHandle_t handle, int n, const In* x, int incx, const In* y, int incy, In* result, bool absolute, bool root) {
     T total = T(0);
     cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
     if (n > 0) {
@@ -223,7 +243,7 @@ cublasStatus_t sum(cublasHandle_t handle, int n, const T* x, int incx, const T* 
         if (status == CUBLAS_STATUS_SUCCESS) cudaMemcpy(&total, memory, sizeof total, cudaMemcpyDeviceToHost);
         cudaFree(memory);
     }
-    if (status == CUBLAS_STATUS_SUCCESS) give(handle, result, root ? T(std::sqrt(total)) : total);
+    if (status == CUBLAS_STATUS_SUCCESS) give(handle, result, In(root ? T(std::sqrt(total)) : total));
     return status;
 }
 template <typename T>
@@ -290,14 +310,14 @@ inline cublasStatus_t move(int columns, int rows, int size, const void* from, in
             batch.add<cudaport_blas::Swap>(n, n, x, incx, y, incy, 1); }); \
     } \
     CUDAPORT_BLAS cublas##S##dot(cublasHandle_t handle, int n, const T* x, int incx, const T* y, int incy, T* result) { \
-        return cudaport_blas::sum(handle, n, x, incx, y, incy, result, false, false); \
+        return cudaport_blas::sum<T>(handle, n, x, incx, y, incy, result, false, false); \
     } \
     /* shortcut: squares of numbers over 1e19 are too large for a float; scale them first when somebody needs that. */ \
     CUDAPORT_BLAS cublas##S##nrm2(cublasHandle_t handle, int n, const T* x, int incx, T* result) { \
-        return cudaport_blas::sum(handle, n, x, incx, x, incx, result, false, true); \
+        return cudaport_blas::sum<T>(handle, n, x, incx, x, incx, result, false, true); \
     } \
     CUDAPORT_BLAS cublas##S##asum(cublasHandle_t handle, int n, const T* x, int incx, T* result) { \
-        return cudaport_blas::sum(handle, n, x, incx, x, incx, result, true, false); \
+        return cudaport_blas::sum<T>(handle, n, x, incx, x, incx, result, true, false); \
     } \
     CUDAPORT_BLAS cublas##S##gemv(cublasHandle_t handle, cublasOperation_t turned, int m, int n, const T* alpha, const T* a, \
                                   int lda, const T* x, int incx, const T* beta, T* y, int incy) { \
@@ -350,6 +370,55 @@ CUDAPORT_BLAS_GEMM(__half, H)
 CUDAPORT_BLAS_FIND(float, s)
 CUDAPORT_BLAS_FIND(double, d)
 #undef CUDAPORT_BLAS_FIND
+CUDAPORT_BLAS cublasDotEx(cublasHandle_t handle, int n, const void* x, cudaDataType_t type_x, int incx, const void* y,
+                          cudaDataType_t type_y, int incy, void* result, cudaDataType_t type, cudaDataType_t calculate) {
+    const auto add = [&](auto in, auto total) {
+        typedef decltype(in) T;
+        return cudaport_blas::sum<decltype(total)>(handle, n, (const T*)x, incx, (const T*)y, incy, (T*)result, false, false);
+    };
+    if (type_x != type || type_y != type || calculate != (type == CUDA_R_64F ? CUDA_R_64F : CUDA_R_32F))
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    switch (type) {
+        case CUDA_R_32F: return add(float(), float());
+        case CUDA_R_64F: return add(double(), double());
+        case CUDA_R_16F: return add(__half(), float());
+        case CUDA_R_16BF: return add(__nv_bfloat16(), float());
+        default: return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
+}
+CUDAPORT_BLAS cublasGemmStridedBatchedEx(cublasHandle_t handle, cublasOperation_t turn_a, cublasOperation_t turn_b, int m, int n, int k,
+        const void* alpha, const void* a, cudaDataType_t type_a, int lda, long long far_a, const void* b, cudaDataType_t type_b, int ldb,
+        long long far_b, const void* beta, void* c, cudaDataType_t type_c, int ldc, long long far_c, int count,
+        cublasComputeType_t calculate, cublasGemmAlgo_t) {
+    const auto multiply = [&](auto in, auto out, auto number) {  // number has the type of alpha and beta.
+        typedef decltype(in) In;
+        typedef decltype(out) Out;
+        typedef decltype(number) T;
+        return cudaport_blas::gemm(handle, turn_a, turn_b, m, n, k, (const T*)alpha, (const In*)a, lda, far_a, (const In*)b, ldb, far_b,
+                                   (const T*)beta, (Out*)c, ldc, far_c, count);
+    };
+    const bool same = type_a == type_c, floats = calculate != CUBLAS_COMPUTE_64F && calculate != CUBLAS_COMPUTE_32I;
+    if (type_a != type_b) return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (calculate == CUBLAS_COMPUTE_16F)
+        return type_a == CUDA_R_16F && same ? multiply(__half(), __half(), __half()) : CUBLAS_STATUS_NOT_SUPPORTED;
+    if (calculate == CUBLAS_COMPUTE_64F)
+        return type_a == CUDA_R_64F && same ? multiply(double(), double(), double()) : CUBLAS_STATUS_NOT_SUPPORTED;
+    if (type_a == CUDA_R_8I && type_c == CUDA_R_32I && calculate == CUBLAS_COMPUTE_32I)
+        return multiply((signed char)0, int(), int());
+    if (!floats || !(same || type_c == CUDA_R_32F)) return CUBLAS_STATUS_NOT_SUPPORTED;
+    switch (type_a) {
+        case CUDA_R_32F: return multiply(float(), float(), float());
+        case CUDA_R_16F: return same ? multiply(__half(), __half(), float()) : multiply(__half(), float(), float());
+        case CUDA_R_16BF: return same ? multiply(__nv_bfloat16(), __nv_bfloat16(), float()) : multiply(__nv_bfloat16(), float(), float());
+        default: return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
+}
+CUDAPORT_BLAS cublasGemmEx(cublasHandle_t handle, cublasOperation_t turn_a, cublasOperation_t turn_b, int m, int n, int k,
+        const void* alpha, const void* a, cudaDataType_t type_a, int lda, const void* b, cudaDataType_t type_b, int ldb, const void* beta,
+        void* c, cudaDataType_t type_c, int ldc, cublasComputeType_t calculate, cublasGemmAlgo_t algorithm) {
+    return cublasGemmStridedBatchedEx(handle, turn_a, turn_b, m, n, k, alpha, a, type_a, lda, 0, b, type_b, ldb, 0, beta, c, type_c, ldc, 0,
+                                      1, calculate, algorithm);
+}
 #undef CUDAPORT_BLAS_GEMM
 #undef CUDAPORT_BLAS_FOR
 #undef CUDAPORT_BLAS

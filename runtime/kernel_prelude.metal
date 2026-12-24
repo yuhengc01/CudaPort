@@ -50,6 +50,18 @@ template <typename T> inline device T* matrix(device T* first, uint i, long far)
 template <typename T> inline device T* matrix(device T* const device* list, uint i, long) { return list[i]; }
 template <typename T> inline device T* matrix(device T* device* list, uint i, long) { return list[i]; }
 template <typename T, typename From> inline void store(device T* to, From value) { *to = T(value); }
+template <typename T> struct plain { typedef T type; };  // Without const and &, wherever it is.
+template <typename T> struct plain<const T> { typedef T type; };
+template <typename T> struct plain<thread T&> { typedef typename plain<T>::type type; };
+template <typename T> struct plain<device T&> { typedef typename plain<T>::type type; };
+template <typename T> struct plain<constant T&> { typedef typename plain<T>::type type; };
+template <typename T> struct plain<threadgroup T&> { typedef typename plain<T>::type type; };
+template <typename A, typename B> struct common { typedef decltype(true ? A() : B()) type; };
+template <typename A> struct common<A, A> { typedef A type; };
+template <typename A, typename B> struct common_type {
+    typedef typename common<typename plain<A>::type, typename plain<B>::type>::type type;
+};
+template <typename A, typename B> using common_type_t = typename common_type<A, B>::type;
 
 template <typename To, typename From> inline To copy_bytes(To to, From from, ulong size) {
     for (ulong i = 0; i < size; ++i) pointer_cast<uchar>(to)[i] = pointer_cast<const uchar>(from)[i];
@@ -246,8 +258,13 @@ CUDAPORT_MATH2(pow)
 using metal::isfinite;
 using metal::signbit;
 inline float nearbyintf(float x) { return metal::rint(x); }
-inline int lrintf(float x) { return int(metal::rint(x)); }
-inline int lroundf(float x) { return int(metal::round(x)); }
+inline float nearbyint(float x) { return metal::rint(x); }
+#define CUDAPORT_TO_LONG(name, how) \
+    inline long l##name##f(float x) { return long(metal::how(x)); } inline long l##name(float x) { return long(metal::how(x)); }
+CUDAPORT_TO_LONG(rint, rint)
+CUDAPORT_TO_LONG(lrint, rint)
+CUDAPORT_TO_LONG(round, round)
+CUDAPORT_TO_LONG(lround, round)
 inline float fmaf(float a, float b, float c) { return metal::fma(a, b, c); }
 inline float fma(float a, float b, float c) { return metal::fma(a, b, c); }
 inline float ldexpf(float x, int e) { return metal::ldexp(x, e); }
@@ -349,7 +366,34 @@ inline uint __byte_perm(uint a, uint b, uint which) {
     for (int i = 0; i < 4; ++i) result |= uint((both >> (((which >> (4 * i)) & 7) * 8)) & 0xff) << (8 * i);
     return result;
 }
+// Two or four small numbers in one.
+#define CUDAPORT_PARTS(name, type, result) inline uint name(uint x, uint y) { \
+    const type a = as_type<type>(x), b = as_type<type>(y); return as_type<uint>(type(result)); }
+#define CUDAPORT_MORE_PARTS(name, result) CUDAPORT_PARTS(name##s2, short2, result) CUDAPORT_PARTS(name##u2, ushort2, result) \
+    CUDAPORT_PARTS(name##s4, char4, result) CUDAPORT_PARTS(name##u4, uchar4, result)
+CUDAPORT_MORE_PARTS(__vmax, metal::max(a, b))
+CUDAPORT_MORE_PARTS(__vmin, metal::min(a, b))
+CUDAPORT_PARTS(__vadd2, ushort2, a + b)
+CUDAPORT_PARTS(__vadd4, uchar4, a + b)
+CUDAPORT_PARTS(__vsub2, ushort2, a - b)
+CUDAPORT_PARTS(__vsub4, uchar4, a - b)
+inline int __dp4a(int x, int y, int sum) {
+    const int4 all = int4(as_type<char4>(x)) * int4(as_type<char4>(y));
+    return sum + all.x + all.y + all.z + all.w;
+}
+inline uint __dp4a(uint x, uint y, uint sum) {
+    const uint4 all = uint4(as_type<uchar4>(x)) * uint4(as_type<uchar4>(y));
+    return sum + all.x + all.y + all.z + all.w;
+}
+
+// Hints for the caches of NVIDIA's cards change nothing here.
 template <typename T> inline T __ldg(device const T* p) { return *p; }
+template <typename T> inline T __ldcg(device const T* p) { return *p; }
+template <typename T> inline T __ldca(device const T* p) { return *p; }
+template <typename T> inline T __ldcs(device const T* p) { return *p; }
+template <typename T> inline T __ldlu(device const T* p) { return *p; }
+template <typename T, typename From> inline void __stcg(device T* p, From value) { *p = value; }
+template <typename T, typename From> inline void __stcs(device T* p, From value) { *p = value; }
 
 // Order of memory operations between threads
 #define CUDAPORT_ALL_MEMORY (metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup)

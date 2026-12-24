@@ -137,8 +137,41 @@ static void more(int m, int n) {
     cudaFree(result);
 }
 
+template <typename In, typename Out, typename T>
+static void named_types(cudaDataType_t in, cudaDataType_t out, cublasComputeType_t calculate) {
+    const int m = 9, n = 7, k = 5;
+    Array<In> a(m * k, 1), b(k * n, 2);
+    Array<Out> c(m * n, 3);
+    const T alpha = 2, beta = 3;
+    expect(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_T, m, n, k, &alpha, a.gpu, in, m, b.gpu, in, n, &beta, c.gpu, out, m, calculate,
+                        CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS, "gemmEx succeeds", calculate);
+    for (int i = 0; i < m * n; i++) {
+        float total = 0;
+        for (int j = 0; j < k; j++) total += float(a.cpu[i % m + j * m]) * float(b.cpu[i / m + j * n]);
+        c.cpu[i] = Out(2 * total + 3 * float(c.cpu[i]));
+    }
+    expect(c.same(), "gemmEx", in * 100 + out);
+}
+template <typename T> static void named_dot(cudaDataType_t type, cudaDataType_t calculate) {
+    const int n = 700;
+    Array<T> x(n, 1), y(n, 4);
+    double total = 0;
+    T got = 0;
+    for (int i = 0; i < n; i++) total += double(float(x.cpu[i])) * double(float(y.cpu[i]));
+    expect(cublasDotEx(handle, n, x.gpu, type, 1, y.gpu, type, 1, &got, type, calculate) == CUBLAS_STATUS_SUCCESS && got == T(total),
+           "dotEx", type);
+}
+
 int main() {
     cublasCreate(&handle);
+    named_types<float, float, float>(CUDA_R_32F, CUDA_R_32F, CUBLAS_COMPUTE_32F);
+    named_types<double, double, double>(CUDA_R_64F, CUDA_R_64F, CUBLAS_COMPUTE_64F);
+    named_types<__half, __half, __half>(CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_16F);
+    named_types<__half, float, float>(CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F);
+    named_types<__nv_bfloat16, __nv_bfloat16, float>(CUDA_R_16BF, CUDA_R_16BF, CUBLAS_COMPUTE_32F_FAST_16BF);
+    named_types<signed char, int, int>(CUDA_R_8I, CUDA_R_32I, CUBLAS_COMPUTE_32I);
+    named_dot<float>(CUDA_R_32F, CUDA_R_32F), named_dot<double>(CUDA_R_64F, CUDA_R_64F);
+    named_dot<__half>(CUDA_R_16F, CUDA_R_32F), named_dot<__nv_bfloat16>(CUDA_R_16BF, CUDA_R_32F);
     for (int n : {1, 2, 255, 256, 257, 70001}) vectors_S(n, 1, 1), vectors_D(n, 1, 1), vectors_S(n, 2, -1), vectors_D(n, -2, 1);
     for (int turns = 0; turns < 4; turns++) {
         for (int beta : {0, 1}) {

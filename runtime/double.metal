@@ -366,6 +366,10 @@ inline double_cuda rint(double_cuda x) {
     return fabs(x) >= big ? x : copysign(fabs(x) + big - big, x);
 }
 inline double_cuda nearbyint(double_cuda x) { return rint(x); }
+inline long lrint(double_cuda x) { return long(rint(x)); }
+inline long llrint(double_cuda x) { return long(rint(x)); }
+inline long lround(double_cuda x) { return long(round(x)); }
+inline long llround(double_cuda x) { return long(round(x)); }
 CUDAPORT_CALL double_cuda fmod(double_cuda a, double_cuda b) {
     if (isnan(a) || isnan(b) || isinf(a) || b == 0) return CUDAPORT_F64(cudaport::f64_nan);
     if (isinf(b) || fabs(a) < fabs(b)) return a;

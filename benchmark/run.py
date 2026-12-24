@@ -208,18 +208,29 @@ def real(runner, options):
         arguments = [*about["sources"], *(f"{kind}{value}" for kind in ("-I", "-D") for value in about[kind])]
         return folder, about, *runner.build(folder.name, folder, [a for a in arguments if a not in ("-I", "-D")])
 
+    def attempt(folder, about, program, why, errors):
+        if not program:
+            return {"result": "no build", "why": why, "output": errors}
+        if not options.seconds:
+            return {"result": "builds"}
+        code, log = runner.run([program, *about["run"][1:]], folder, options.seconds)
+        return {"result": judge(code, log), "code": code, "output": log[:1500] + log[1500:][-1500:]}
+
+    waits = [30, 60]  # A program that hangs the GPU takes it away from the ones after it too, for about a minute.
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
-        for folder, about, program, why, errors in pool.map(build, folders):
-            if program:
-                if not options.seconds:
-                    yield folder.name[:-5], {"result": "builds"}
-                    program.unlink()
-                    continue
-                code, log = runner.run([program, *about["run"][1:]], folder, options.seconds)
-                yield folder.name[:-5], {"result": judge(code, log), "code": code, "output": log[:1500] + log[1500:][-1500:]}
-                program.unlink()
-            else:
-                yield folder.name[:-5], {"result": "no build", "why": why, "output": errors}
+        for built in pool.map(build, folders):
+            result = attempt(*built)
+            for wait in waits:
+                if result["result"] != "no GPU" and result.get("output", "").strip() != "error: the GPU side did not compile":
+                    break
+                time.sleep(wait)
+                built = built if built[2] else build(built[0])
+                result = attempt(*built)
+            if result["result"] == "no GPU":
+                waits = []  # It does not come back.
+            if built[2]:
+                built[2].unlink()
+            yield built[0].name[:-5], result
 
 
 # Random programs ---------------------------------------------------------------------------------

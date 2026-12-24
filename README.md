@@ -71,6 +71,7 @@ Add `CUDAPORT_TRACE=1` before a program to see each kernel run on the GPU.
   `atomicAdd` on 64-bit ones
 - Vectors such as `float3`, `int3` and `uchar4`, with CUDA's sizes and `helper_math.h`
 - The basic functions of cuBLAS, such as `axpy`, `dot`, `gemv` and `gemm`, for `float` and `double`, and `gemm` for `half`
+- The complex numbers of `cuComplex.h`
 - Thrust's `device_vector` and `host_vector`, and algorithms such as `transform`, `reduce`, `sort`,
   `copy_if` and both scans, with functions, functors and `__device__` lambdas such as `[=]`
 - CUB's `BlockReduce`, `BlockScan`, `WarpReduce`, `DeviceReduce` and `DeviceScan`

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include "vector_types.h"
 #ifdef __CUDACC__  // nvcc gives .cu files these without asking.
+#include <cassert>
 #include <cstdio>
 #include "host_math.h"
 typedef unsigned long ulong;  // Linux has uint, ushort and ulong; macOS only has the first two.
