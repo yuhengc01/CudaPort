@@ -78,6 +78,9 @@ __global__ void dialect(REAL *__restrict__ out, const REAL *in, Row *rows, std::
     rows[i / WIDTH][i % WIDTH] = first_one * 1000 + second_one * 100 + int(Shape::FLAT) * 10 + half_up(3) + two.v
                                  + put(from, to, std::min(int(i), 3)) + reinterpret_cast<const int*>(in)[0];
 }
+__global__ void through_list(float* const* lists, float* more[], int count) {
+    if (threadIdx.x < count) more[1][threadIdx.x] = lists[0][threadIdx.x] * 2 + lists[1][threadIdx.x];
+}
 }  // namespace
 int main() {
     float *in, *out, *scaled, numbers[COUNT] = {0, 1, 2, 3, 4, 5, 6, 7}, got[COUNT], more[COUNT];
@@ -93,6 +96,13 @@ int main() {
     threads = make_uint3(COUNT, 1, 1);
     LAUNCH(dialect, threads, out, in, rows, COUNT, last);
     cudaMemcpy(&end, last, sizeof end, cudaMemcpyDeviceToHost);
+    float *lists[] = {in, out}, **gpu_lists, before[COUNT], after[COUNT];
+    cudaMemcpy(before, out, sizeof before, cudaMemcpyDeviceToHost);
+    cudaMalloc(&gpu_lists, sizeof lists);
+    cudaMemcpy(gpu_lists, lists, sizeof lists, cudaMemcpyHostToDevice);
+    through_list<<<1, COUNT>>>(gpu_lists, gpu_lists, COUNT);
+    cudaMemcpy(after, out, sizeof after, cudaMemcpyDeviceToHost);
+    cudaMemcpy(out, before, sizeof before, cudaMemcpyHostToDevice);
     float scale = 3, shift = 1;
     thrust::transform(thrust::device, in, in + COUNT, scaled, [=] __device__(float v) { float w = v * scale; return w + shift; });
     cudaMemcpy(got, out, sizeof got, cudaMemcpyDeviceToHost);
@@ -100,6 +110,7 @@ int main() {
     cudaMemcpy(cells, rows, sizeof cells, cudaMemcpyDeviceToHost);
     int wrong = end.a != 9 || end.b != 1;
     for (int i = 0; i < COUNT; i++) {
+        wrong += after[i] != numbers[i] * 2 + before[i];
         const float want = i + 3.14159265f * 1.25f + 6 + (i ? i : 100) + 1;
         const int cell = 3478 + min(i, 3), found = cells[i / WIDTH][i % WIDTH];
         if (fabsf(got[i] - want) > 1e-4f || found != cell || more[i] != i * 3 + 1)

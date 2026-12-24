@@ -152,8 +152,9 @@ struct Generated {
     static void argument(const std::string& name, std::string& declarations, std::string& fields, std::string& locals) {
         const std::string type = Metal<T>::name();
         declarations += Metal<T>::declaration();
-        if (!std::is_empty_v<T>) fields += type + " " + name + "; ";
-        locals += type + " " + name + (std::is_empty_v<T> ? "{};" : " = args." + name + ";") + " typedef " +
+        const bool list = std::is_pointer_v<std::remove_pointer_t<T>>;  // Metal takes no pointers to pointers.
+        if (!std::is_empty_v<T>) fields += (list ? "ulong" : type) + " " + name + "; ";
+        locals += type + " " + name + (std::is_empty_v<T> ? "{};" : " = (" + type + ")args." + name + ";") + " typedef " +
                   Metal<std::remove_cv_t<std::remove_pointer_t<T>>>::name() + " " + name + "_t;\n";
     }
     static inline const char* const registered = name();  // Before main, so that all kernels are compiled together.

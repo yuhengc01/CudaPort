@@ -1090,8 +1090,11 @@ def metal_item(item, types, context):
 def metal_kernel(kernel, unique, types, context):
     name, body = metal_name(kernel.name), kernel.body
     types = types | {metal_name(p.name) for p in kernel.template if p.kind == "type"}
-    fields = " ".join(f"{to_metal(spaced(p.tokens), types)};" for p in kernel.params)
-    copies = " ".join(f"{to_metal(spaced(p.tokens), types)} = cudaport_args.{metal_name(p.name)};" for p in kernel.params)
+    lists = {p.name for p in kernel.params if [t.text for t in p.tokens].count("*") > 1}  # Metal takes no pointers to pointers.
+    fields = " ".join(f"ulong {metal_name(p.name)};" if p.name in lists else f"{to_metal(spaced(p.tokens), types)};"
+                      for p in kernel.params)
+    copies = " ".join(f"{to_metal(spaced(p.tokens), types)} = " + (f"({to_metal(spaced(p.tokens[:-1]), types)})" if p.name in lists else "")
+                      + f"cudaport_args.{metal_name(p.name)};" for p in kernel.params)
     template = label = given = ""
     if kernel.template:
         template = "template <" + ", ".join(to_metal(spaced(p.tokens), types) for p in kernel.template) + "> "
